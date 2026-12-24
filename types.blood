@@ -28,7 +28,9 @@ pub fn Rect.union(a: Rect, b: Rect) -> Rect {
     let y0 = std.num.min<u32>(a.y, b.y)
     let x1 = std.num.max<u64>(a.x.to_u64() + a.w.to_u64(), b.x.to_u64() + b.w.to_u64())
     let y1 = std.num.max<u64>(a.y.to_u64() + a.h.to_u64(), b.y.to_u64() + b.h.to_u64())
-    Rect { x: x0, y: y0, w: (x1 - x0.to_u64()).to_u32(), h: (y1 - y0.to_u64()).to_u32() }
+    let w = std.num.min<u64>(x1 - x0.to_u64(), 0xffff_ffffu64).to_u32()
+    let h = std.num.min<u64>(y1 - y0.to_u64(), 0xffff_ffffu64).to_u32()
+    Rect { x: x0, y: y0, w, h }
 }
 
 pub fn Rect.intersects_or_touches(a: Rect, b: Rect, gap: u32) -> bool {

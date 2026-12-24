@@ -17,7 +17,14 @@ pub fn handle_mcp_line(line: str) -> Option<str> needs { std.sys.Fs } {
     let incoming: jsonrpc.Incoming = try {
         jsonrpc.parse_incoming(trimmed)?
     } catch {
-        jsonrpc.Error { .. } => return .Some(parse_error_response()),
+        jsonrpc.Error { code, message, .. } => {
+            let rpc_err = if code != 0i32 {
+                jsonrpc.RpcError.new(code, message)
+            } else {
+                jsonrpc.RpcError.parse_error()
+            }
+            return .Some(encode_response_string(jsonrpc.Response.err(jsonrpc.Id.null(), move rpc_err)))
+        },
     }
     match incoming {
         .Single { item } => match handle_incoming_item(move item) {
@@ -43,14 +50,18 @@ pub fn handle_mcp_line(line: str) -> Option<str> needs { std.sys.Fs } {
 /// Never writes non-protocol text to stdout.
 pub fn run_mcp_stdio() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let buffer = std.bytes.Bytes.new()
+    let scan_at: u64 = 0u64
+    let discarding = false
     while true {
         let got = std.sys.Stdio.read_in(mut buffer)?
         if got == 0u64 {
             break
         }
-        process_buffered_lines(mut buffer)?
+        process_buffered_lines(mut buffer, mut scan_at, mut discarding)?
     }
-    if !buffer.is_empty() {
+    if discarding {
+        emit_payload_too_large()?
+    } else if !buffer.is_empty() {
         emit_line_from_bytes(buffer, 0u64, buffer.len())?
     }
 }
@@ -65,39 +76,15 @@ priv struct DiffRequest {
     pub crop_prefix: str = "crop",
 }
 
-priv fn execute_diff(request: DiffRequest) -> DiffResult needs { std.sys.Fs } fails { BloodshotError } {
-    let expected = load_image(request.expected_path)?
-    let actual = load_image(request.actual_path)?
-    let result = compare_images(expected, actual, request.config)
-    write_diff_outputs(expected, actual, request, result)?
-    result
-}
-
 priv struct LintRequest {
     pub image_path: str,
     pub config: LintConfig,
     pub out_annotated_path: Option<str> = .None,
 }
 
-priv fn execute_lint(request: LintRequest) -> LintResult needs { std.sys.Fs } fails { BloodshotError } {
-    let img = load_image(request.image_path)?
-    let result = lint_image(img, request.config)
-    if request.out_annotated_path is .Some(path) {
-        let png = render_lint_overlay(img, result)?
-        save_bytes(path, png)?
-    }
-    result
-}
-
 priv struct SequenceRequest {
     pub paths: Vec<str>,
     pub config: SequenceConfig,
-}
-
-priv fn execute_sequence(request: SequenceRequest) -> SequenceResult needs { std.sys.Fs } fails { BloodshotError } {
-    let frames = load_sequence_frames(request.paths.view_of())?
-    let result = analyze_sequence(frames.view_of(), request.config)?
-    result
 }
 
 priv struct CropRequest {
@@ -107,61 +94,84 @@ priv struct CropRequest {
     pub out_path: str,
 }
 
-priv fn execute_crop(move request: CropRequest) -> str needs { std.sys.Fs } fails { BloodshotError } {
-    let img = load_image(request.image_path)?
-    let png = crop_rect(img, request.rect, request.pad)?
-    save_bytes(request.out_path, png)?
-    request.out_path
-}
-
-priv fn write_diff_outputs(
-    expected: view image.Image,
-    actual: view image.Image,
-    request: DiffRequest,
-    result: view DiffResult,
-) -> () needs { std.sys.Fs } fails { BloodshotError } {
-    if request.out_diff_path.is_some() || request.out_side_by_side_path.is_some() {
-        let heatmap = render_diff_heatmap_image(expected, actual, request.config, result)?
-        if request.out_diff_path is .Some(path) {
-            let png = encode_png(heatmap)?
-            save_bytes(path, png)?
-        }
-        if request.out_side_by_side_path is .Some(path) {
-            let png = render_side_by_side(expected, actual, heatmap)?
-            save_bytes(path, png)?
-        }
-    }
-    if request.out_crops_dir is .Some(dir) {
-        write_region_crops(actual, result, dir, request.crop_prefix)?
-    }
-}
-
-priv fn write_region_crops(
-    actual: view image.Image,
-    result: view DiffResult,
-    dir: str,
-    crop_prefix: str,
-) -> () needs { std.sys.Fs } fails { BloodshotError } {
-    let i: u64 = 0u64
-    while i < result.dirty_regions.len() {
-        let dirty_rect = result.dirty_regions[i]
-        if region_in_bounds(actual, dirty_rect) {
-            let png = crop_rect(actual, dirty_rect, 8u32)?
-            let path = std.path.join(dir, "${crop_prefix}_${i}.png")
-            save_bytes(path, png)?
-        }
-        i += 1u64
-    }
-}
-
-priv fn region_in_bounds(img: view image.Image, dirty: Rect) -> bool {
-    dirty.x.to_u64() + dirty.w.to_u64() <= img.w.to_u64()
-        && dirty.y.to_u64() + dirty.h.to_u64() <= img.h.to_u64()
+@derive(std.Json)
+priv struct CropOutput {
+    pub out_path: str,
 }
 
 priv enum ToolOutcome {
     Success { text: str },
     Failure { message: str },
+}
+
+priv fn process_buffered_lines(
+    mut buffer: std.bytes.Bytes,
+    mut scan_at: u64,
+    mut discarding: bool,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let len = buffer.len()
+    let start: u64 = 0u64
+    let pos: u64 = scan_at
+    while pos < len {
+        let nl = std.bytes.find_byte(buffer.view_of(), pos, len, '\n')
+        if nl == len {
+            break
+        }
+        if discarding {
+            emit_payload_too_large()?
+            discarding = false
+        } else {
+            emit_line_from_bytes(buffer, start, nl)?
+        }
+        start = nl + 1u64
+        pos = start
+    }
+    if start > 0u64 {
+        buffer.consume(start)
+    }
+    if discarding {
+        buffer.clear()
+        scan_at = 0u64
+    } else if buffer.len() > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES {
+        discarding = true
+        buffer.clear()
+        scan_at = 0u64
+    } else {
+        scan_at = buffer.len()
+    }
+}
+
+priv fn emit_line_from_bytes(
+    buffer: std.bytes.Bytes,
+    from: u64,
+    to: u64,
+) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let end: u64 = if to > from && buffer.byte(to - 1u64) == '\r' { to - 1u64 } else { to }
+    if end - from > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES {
+        emit_payload_too_large()?
+        return
+    }
+    let decoded: Option<str> = try {
+        .Some(buffer.to_str_range(from, end)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let response: Option<str> = match decoded {
+        .Some(text) => handle_mcp_line(text),
+        .None => .Some(parse_error_response()),
+    }
+    if response is .Some(resp) {
+        std.sys.Stdio.write_out("$resp\n")?
+    }
+}
+
+priv fn emit_payload_too_large() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let resp = jsonrpc.Response.err(
+        jsonrpc.Id.null(),
+        jsonrpc.RpcError.new(jsonrpc.ERR_INVALID_REQUEST, "payload exceeds maximum size"),
+    )
+    let encoded = encode_response_string(resp)
+    std.sys.Stdio.write_out("$encoded\n")?
 }
 
 priv fn handle_incoming_item(move item: jsonrpc.IncomingItem) -> Option<jsonrpc.Response> needs { std.sys.Fs } {
@@ -219,6 +229,14 @@ priv fn handle_tools_call(move id: jsonrpc.Id, move params: Option<str>) -> json
         .None => return invalid_params_response(move id),
     }
     let cur = std.json.Cursor.new(raw_params)
+    let params_kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return invalid_params_response(move id),
+    }
+    if !(params_kind is .Object) {
+        return invalid_params_response(move id)
+    }
     let parsed_name: Option<str> = try {
         cur.opt_str("name")?
     } catch {
@@ -235,7 +253,18 @@ priv fn handle_tools_call(move id: jsonrpc.Id, move params: Option<str>) -> json
     }
     let empty_args: str = "{}"
     let args: std.json.Cursor = match maybe_args {
-        .Some(c) => c,
+        .Some(c) => {
+            let arg_kind: std.json.Kind = try {
+                c.kind()?
+            } catch {
+                std.json.Bad { .. } => return invalid_params_response(move id),
+            }
+            match arg_kind {
+                .Null => std.json.Cursor.new(empty_args),
+                .Object => c,
+                _ => return invalid_params_response(move id),
+            }
+        },
         .None => std.json.Cursor.new(empty_args),
     }
     let outcome: ToolOutcome = dispatch_tool(tool_name, args)
@@ -320,11 +349,6 @@ priv fn run_crop_tool(args: std.json.Cursor) -> ToolOutcome needs { std.sys.Fs }
         e => return ToolOutcome.Failure { message: e.message() },
     }
     ToolOutcome.Success { text: std.json.encode(CropOutput { out_path: saved_path }) }
-}
-
-@derive(std.Json)
-priv struct CropOutput {
-    pub out_path: str,
 }
 
 priv fn parse_diff_args(args: std.json.Cursor) -> DiffRequest fails { BloodshotError, std.json.Bad } {
@@ -425,6 +449,88 @@ priv fn optional_u32_arg(args: std.json.Cursor, key: str, fallback: u32) -> u32 
     }
 }
 
+priv fn execute_diff(request: DiffRequest) -> DiffResult needs { std.sys.Fs } fails { BloodshotError } {
+    let expected = load_image(request.expected_path)?
+    let actual = load_image(request.actual_path)?
+    let result = compare_images(expected, actual, request.config)
+    write_diff_outputs(expected, actual, request, result)?
+    result
+}
+
+priv fn write_diff_outputs(
+    expected: view image.Image,
+    actual: view image.Image,
+    request: DiffRequest,
+    result: view DiffResult,
+) -> () needs { std.sys.Fs } fails { BloodshotError } {
+    match request.out_side_by_side_path {
+        .Some(side_path) => {
+            let heatmap = render_diff_heatmap_image(expected, actual, request.config, result)?
+            if request.out_diff_path is .Some(diff_path) {
+                let diff_png = encode_png(heatmap)?
+                save_bytes(diff_path, diff_png)?
+            }
+            let side_png = render_side_by_side(expected, actual, heatmap)?
+            save_bytes(side_path, side_png)?
+        },
+        .None => {
+            if request.out_diff_path is .Some(diff_path) {
+                let diff_png = render_diff_heatmap(expected, actual, request.config, result)?
+                save_bytes(diff_path, diff_png)?
+            }
+        },
+    }
+    if request.out_crops_dir is .Some(dir) {
+        write_region_crops(actual, result, dir, request.crop_prefix)?
+    }
+}
+
+priv fn write_region_crops(
+    actual: view image.Image,
+    result: view DiffResult,
+    dir: str,
+    crop_prefix: str,
+) -> () needs { std.sys.Fs } fails { BloodshotError } {
+    let i: u64 = 0u64
+    while i < result.dirty_regions.len() {
+        let dirty_rect = result.dirty_regions[i]
+        if region_in_bounds(actual, dirty_rect) {
+            let png = crop_rect(actual, dirty_rect, 8u32)?
+            let path = std.path.join(dir, "${crop_prefix}_${i}.png")
+            save_bytes(path, png)?
+        }
+        i += 1u64
+    }
+}
+
+priv fn region_in_bounds(img: view image.Image, dirty: Rect) -> bool {
+    dirty.x.to_u64() + dirty.w.to_u64() <= img.w.to_u64()
+        && dirty.y.to_u64() + dirty.h.to_u64() <= img.h.to_u64()
+}
+
+priv fn execute_lint(request: LintRequest) -> LintResult needs { std.sys.Fs } fails { BloodshotError } {
+    let img = load_image(request.image_path)?
+    let result = lint_image(img, request.config)
+    if request.out_annotated_path is .Some(path) {
+        let png = render_lint_overlay(img, result)?
+        save_bytes(path, png)?
+    }
+    result
+}
+
+priv fn execute_sequence(request: SequenceRequest) -> SequenceResult needs { std.sys.Fs } fails { BloodshotError } {
+    let frames = load_sequence_frames(request.paths.view_of())?
+    let result = analyze_sequence(frames.view_of(), request.config)?
+    result
+}
+
+priv fn execute_crop(move request: CropRequest) -> str needs { std.sys.Fs } fails { BloodshotError } {
+    let img = load_image(request.image_path)?
+    let png = crop_rect(img, request.rect, request.pad)?
+    save_bytes(request.out_path, png)?
+    request.out_path
+}
+
 priv fn invalid_params_response(move id: jsonrpc.Id) -> jsonrpc.Response {
     jsonrpc.Response.err(move id, jsonrpc.RpcError.invalid_params("missing or invalid tool call params"))
 }
@@ -439,6 +545,11 @@ priv fn ok_response(move id: jsonrpc.Id, raw_result: str) -> jsonrpc.Response {
         .Some(resp) => resp,
         .None => jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.internal_error("cannot encode result")),
     }
+}
+
+priv fn parse_error_response() -> str {
+    let resp = jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.parse_error())
+    encode_response_string(resp)
 }
 
 priv fn encode_response_string(resp: jsonrpc.Response) -> str {
@@ -469,11 +580,6 @@ priv fn encode_batch_string(responses: Vec<jsonrpc.Response>) -> Option<str> {
     encoded
 }
 
-priv fn parse_error_response() -> str {
-    let resp = jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.parse_error())
-    encode_response_string(resp)
-}
-
 priv fn call_tool_result(text: str, is_error: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
     out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
@@ -499,40 +605,4 @@ priv fn initialize_result_json(version: str) -> str {
 
 priv fn tools_list_json() -> str {
     r#"{"tools":[{"name":"bloodshot_diff","description":"Compare two images and report perceptual differences. Write a heatmap, side-by-side image, or crops on request.","inputSchema":{"type":"object","properties":{"expected_path":{"type":"string","description":"Path to the expected image."},"actual_path":{"type":"string","description":"Path to the actual image."},"max_delta_e":{"type":"number","description":"Largest allowed perceptual color difference per pixel."},"max_mismatch_pct":{"type":"number","description":"Largest allowed percentage of differing pixels."},"masks":{"type":"array","items":{"type":"string"},"description":"Rectangles to ignore, each written as x,y,w,h."},"max_shift":{"type":"integer","description":"Largest pixel shift to check when estimating movement."},"out_diff_path":{"type":"string","description":"Write the annotated diff heatmap PNG to this path."},"out_side_by_side_path":{"type":"string","description":"Write the expected, actual, and heatmap comparison PNG to this path."},"out_crops_dir":{"type":"string","description":"Write a padded PNG crop for each dirty region into this directory."}},"required":["expected_path","actual_path"]}},{"name":"bloodshot_lint","description":"Check one image for blank screens, low contrast, clipped edges, misalignment, and theme mismatches.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to the image to check."},"min_contrast":{"type":"number","description":"Smallest allowed contrast ratio for text and controls."},"expect_theme":{"type":"string","enum":["dark","light"],"description":"Expected theme of the image."},"expect_bg":{"type":"string","description":"Expected background color as #RRGGBB."},"out_annotated_path":{"type":"string","description":"Write the annotated lint overlay PNG to this path."}},"required":["image_path"]}},{"name":"bloodshot_sequence","description":"Analyze an ordered frame sequence for flicker, layout jumps, stutter, and missing change.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Frame paths in playback order. Pass one animated GIF to use its frames."},"expect_change":{"type":"boolean","description":"Report an error when the sequence shows no visible change."},"flash_threshold":{"type":"number","description":"Smallest brightness jump that counts as a flash."},"stutter_frames":{"type":"integer","description":"Number of repeated frames that counts as a stutter."}},"required":["paths"]}},{"name":"bloodshot_crop","description":"Crop a padded region from an image and save it as a PNG.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to the image to crop."},"rect":{"type":"string","description":"Region to crop, written as x,y,w,h."},"out_path":{"type":"string","description":"Path to write the cropped PNG."},"pad":{"type":"integer","description":"Pixels of padding to add around the region."}},"required":["image_path","rect","out_path"]}}]}"#
-}
-
-priv fn process_buffered_lines(mut buffer: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let len = buffer.len()
-    let start: u64 = 0u64
-    let pos: u64 = 0u64
-    while pos < len {
-        if buffer.byte(pos) == '\n' {
-            emit_line_from_bytes(buffer, start, pos)?
-            start = pos + 1u64
-        }
-        pos += 1u64
-    }
-    if start > 0u64 {
-        buffer.consume(start)
-    }
-}
-
-priv fn emit_line_from_bytes(
-    buffer: std.bytes.Bytes,
-    from: u64,
-    to: u64,
-) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let end: u64 = if to > from && buffer.byte(to - 1u64) == '\r' { to - 1u64 } else { to }
-    let decoded: Option<str> = try {
-        .Some(buffer.to_str_range(from, end)?)
-    } catch {
-        std.Malformed { .. } => .None
-    }
-    let response: Option<str> = match decoded {
-        .Some(text) => handle_mcp_line(text),
-        .None => .Some(parse_error_response()),
-    }
-    if response is .Some(resp) {
-        std.sys.Stdio.write_out("$resp\n")?
-    }
 }

@@ -118,7 +118,7 @@ pub fn load_sequence_frames(paths: [str]) -> Vec<image.Image> needs { std.sys.Fs
     if paths.len() == 1u64 {
         let bytes = read_file_bytes(paths[0])?
         if is_gif_bytes(bytes) {
-            return decode_gif_frames_bytes(bytes, paths[0])?
+            return load_gif_frames(paths[0])?
         }
         let img = decode_image_bytes(bytes, paths[0])?
         frames.push(move img)
@@ -244,6 +244,9 @@ pub fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
 
 /// Straight RGBA8 relative luminance after compositing translucent pixels (`a < 255`) over opaque white.
 pub fn rgba_relative_luminance(r: u8, g: u8, b: u8, a: u8) -> f64 {
+    if a == 255u8 {
+        return relative_luminance(r, g, b)
+    }
     luminance_from_linear(linear_over_white(r, g, b, a))
 }
 
@@ -252,14 +255,6 @@ pub fn wcag_contrast_ratio(lum1: f64, lum2: f64) -> f64 {
     let hi = std.f64.max(lum1, lum2)
     let lo = std.f64.min(lum1, lum2)
     (hi + 0.05) / (lo + 0.05)
-}
-
-/// Convenience WCAG contrast ratio between two `Rgb8` colors.
-pub fn contrast_ratio_rgb(c1: Rgb8, c2: Rgb8) -> f64 {
-    wcag_contrast_ratio(
-        relative_luminance(c1.r, c1.g, c1.b),
-        relative_luminance(c2.r, c2.g, c2.b),
-    )
 }
 
 @derive(Copy)

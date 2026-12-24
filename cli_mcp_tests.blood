@@ -100,6 +100,18 @@ test "CLI diff reports pass and fail, writes JSON and artifacts, and honors mask
         assert crop.w > 0u32 && crop.h > 0u32
         std.sys.Stdio.Capture.clear_stdout()
 
+        let only_diff_args: Vec<str> = [
+            "diff",
+            "/expected.png",
+            "/actual.png",
+            "--out-diff",
+            "/out/only_diff.png",
+        ]
+        assert run_cli(only_diff_args) == 1u8
+        let only_diff = load_image("/out/only_diff.png")?
+        assert only_diff.w == 16u32 && only_diff.h == 16u32
+        std.sys.Stdio.Capture.clear_stdout()
+
         let masked_args: Vec<str> = ["diff", "/expected.png", "/actual.png", "--mask", "2,2,4,4"]
         assert run_cli(masked_args) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("PASS")
@@ -288,6 +300,11 @@ test "MCP initialize negotiates versions, ignores notifications, and lists tools
         assert mcp_error_code(handle_mcp_line(missing_params) ?? "") == -32602
         let missing_name = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{}}"
         assert mcp_error_code(handle_mcp_line(missing_name) ?? "") == -32602
+        let array_args = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":[]}}"
+        assert mcp_error_code(handle_mcp_line(array_args) ?? "") == -32602
+        let scalar_args = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":\"bad\"}}"
+        assert mcp_error_code(handle_mcp_line(scalar_args) ?? "") == -32602
+        assert mcp_error_code(handle_mcp_line("[]") ?? "") == -32600
 
         let batch = "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
         let batch_resp = handle_mcp_line(batch) ?? ""
@@ -429,6 +446,11 @@ test "MCP tools/call turns missing files, bad arguments, and unknown tools into 
         let result_raw = mcp_result_raw(handle_mcp_line(missing_args) ?? "")
         assert mcp_tool_is_error(result_raw)? == true
         assert mcp_tool_text(result_raw)?.contains("missing required argument")
+
+        let null_args = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":null}}"
+        let null_raw = mcp_result_raw(handle_mcp_line(null_args) ?? "")
+        assert mcp_tool_is_error(null_raw)? == true
+        assert mcp_tool_text(null_raw)?.contains("missing required argument")
     }
 }
 

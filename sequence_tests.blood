@@ -140,6 +140,11 @@ test "sequence validation rejects empty, single, zero-sized, and mismatched fram
         image.Image { w: 4u32, h: 4u32, pixels: [0u8, 0u8, 0u8, 255u8] },
     ]
     assert (try analyze_sequence(short_pixels, config)) is .Err(.InvalidArg { .. })
+    let huge_dims: Vec<image.Image> = [
+        image.Image { w: 0xffff_ffffu32, h: 0xffff_ffffu32, pixels: [] },
+        image.Image { w: 0xffff_ffffu32, h: 0xffff_ffffu32, pixels: [] },
+    ]
+    assert (try analyze_sequence(huge_dims, config)) is .Err(.InvalidArg { .. })
 }
 
 priv fn dark_frame(w: u32, h: u32) -> image.Image {

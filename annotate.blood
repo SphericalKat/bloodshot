@@ -230,11 +230,6 @@ priv fn in_ignore_mask(masks: [Rect], px: u32, py: u32) -> bool {
     false
 }
 
-priv fn put_rgb(mut dst: Vec<u8>, at: u64, c: Rgb8) {
-    let word = c.r.to_u32() | (c.g.to_u32() << 8u32) | (c.b.to_u32() << 16u32) | (255u32 << 24u32)
-    std.Vec.put_u32_le(mut dst, at, word)
-}
-
 priv fn draw_outline(mut dst: Vec<u8>, canvas_w: u64, canvas_h: u64, rect: Rect, thickness: u64, color: Rgb8) {
     let x0 = rect.x.to_u64()
     let y0 = rect.y.to_u64()
@@ -259,6 +254,11 @@ priv fn fill_canvas(mut dst: Vec<u8>, w: u64, h: u64, color: Rgb8) {
             put_rgb(mut dst, (y * w + x) * 4u64, color)
         }
     }
+}
+
+priv fn put_rgb(mut dst: Vec<u8>, at: u64, c: Rgb8) {
+    let word = c.r.to_u32() | (c.g.to_u32() << 8u32) | (c.b.to_u32() << 16u32) | (255u32 << 24u32)
+    std.Vec.put_u32_le(mut dst, at, word)
 }
 
 priv fn blit_image(mut dst: Vec<u8>, dst_w: u64, src: view image.Image, origin_x: u64) {

@@ -19,6 +19,9 @@ pub fn analyze_sequence(
         fail BloodshotError.InvalidArg { message: "frame dimensions must be positive" }
     }
     let total_pixels = w.to_u64() * h.to_u64()
+    if total_pixels > 0x3fff_ffff_ffff_ffffu64 {
+        fail BloodshotError.InvalidArg { message: "frame dimensions are too large" }
+    }
     let expected_bytes = total_pixels * 4u64
     let i: u64 = 0u64
     while i < frames.len() {

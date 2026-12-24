@@ -84,6 +84,8 @@ test "rect geometry uses half-open bounds and merges nearby rects" {
     let a = Rect { x: 10, y: 10, w: 4, h: 4 }
     let b = Rect { x: 30, y: 20, w: 5, h: 6 }
     assert Rect.union(a, b) == Rect { x: 10, y: 10, w: 25, h: 16 }
+    let far = Rect { x: 0xffff_fff8u32, y: 0u32, w: 32u32, h: 4u32 }
+    assert Rect.union(Rect { x: 0u32, y: 0u32, w: 4u32, h: 4u32 }, far).w == 0xffff_ffffu32
     let c = Rect { x: 16, y: 10, w: 2, h: 2 }
     assert !a.intersects_or_touches(c, 0)
     assert a.intersects_or_touches(c, 2)
@@ -157,11 +159,10 @@ test "Oklab, luminance, and WCAG contrast math meet perceptual contracts" {
     let bw_ratio = wcag_contrast_ratio(0.0, 1.0)
     assert bw_ratio > 20.999 && bw_ratio < 21.001
     assert wcag_contrast_ratio(0.5, 0.5) == 1.0
-    let white_rgb = Rgb8 { r: 255, g: 255, b: 255 }
-    let ink = Rgb8 { r: 0x1a, g: 0x1a, b: 0x1a }
-    assert contrast_ratio_rgb(ink, white_rgb) >= 4.5
-    assert contrast_ratio_rgb(white_rgb, white_rgb) == 1.0
-    assert contrast_ratio_rgb(Rgb8 { r: 0, g: 0, b: 0 }, white_rgb) > 20.999
+    let ink_lum = relative_luminance(0x1a, 0x1a, 0x1a)
+    assert wcag_contrast_ratio(ink_lum, lum_white) >= 4.5
+    assert wcag_contrast_ratio(lum_white, lum_white) == 1.0
+    assert wcag_contrast_ratio(relative_luminance(0, 0, 0), lum_white) > 20.999
 }
 
 test "PNG round-trip and save_bytes create nested parent directories" {

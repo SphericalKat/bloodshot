@@ -83,17 +83,19 @@ priv fn run_diff_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             }
             let value = args[i + 1u64]
             if arg == "--max-delta-e" {
-                let parsed = parse_cli_f64(value, arg)
+                let parsed = parse_cli_f64(value)
                 if parsed is .Some(v) {
                     config.max_delta_e = v
                 } else {
+                    report_error("$arg needs a number, got '$value'")
                     return 2u8
                 }
             } else if arg == "--max-mismatch-pct" {
-                let parsed = parse_cli_f64(value, arg)
+                let parsed = parse_cli_f64(value)
                 if parsed is .Some(v) {
                     config.max_mismatch_pct = v
                 } else {
+                    report_error("$arg needs a number, got '$value'")
                     return 2u8
                 }
             } else if arg == "--mask" {
@@ -107,10 +109,11 @@ priv fn run_diff_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
                 }
                 config.ignore_masks.push(mask.rect)
             } else if arg == "--max-shift" {
-                let parsed = parse_cli_u32(value, arg)
+                let parsed = parse_cli_u32(value)
                 if parsed is .Some(v) {
                     config.max_shift = v
                 } else {
+                    report_error("$arg needs a non-negative 32-bit integer, got '$value'")
                     return 2u8
                 }
             } else if arg == "--out-diff" {
@@ -193,10 +196,11 @@ priv fn run_lint_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             }
             let value = args[i + 1u64]
             if arg == "--min-contrast" {
-                let parsed = parse_cli_f64(value, arg)
+                let parsed = parse_cli_f64(value)
                 if parsed is .Some(v) {
                     config.min_contrast = v
                 } else {
+                    report_error("$arg needs a number, got '$value'")
                     return 2u8
                 }
             } else if arg == "--expect-theme" {
@@ -286,17 +290,19 @@ priv fn run_sequence_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
             }
             let value = args[i + 1u64]
             if arg == "--flash-threshold" {
-                let parsed = parse_cli_f64(value, arg)
+                let parsed = parse_cli_f64(value)
                 if parsed is .Some(v) {
                     config.flash_threshold = v
                 } else {
+                    report_error("$arg needs a number, got '$value'")
                     return 2u8
                 }
             } else {
-                let parsed = parse_cli_u32(value, arg)
+                let parsed = parse_cli_u32(value)
                 if parsed is .Some(v) {
                     config.stutter_frames = v
                 } else {
+                    report_error("$arg needs a non-negative 32-bit integer, got '$value'")
                     return 2u8
                 }
             }
@@ -354,10 +360,11 @@ priv fn run_crop_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             if arg == "--out" {
                 out_path = .Some(value.clone())
             } else {
-                let parsed = parse_cli_u32(value, arg)
+                let parsed = parse_cli_u32(value)
                 if parsed is .Some(v) {
                     pad = v
                 } else {
+                    report_error("$arg needs a non-negative 32-bit integer, got '$value'")
                     return 2u8
                 }
             }
@@ -441,32 +448,24 @@ priv fn wants_help(args: [str]) -> bool {
     false
 }
 
-priv fn parse_cli_f64(text: str, flag: str) -> Option<f64> needs { std.sys.Stdio } {
-    let parsed: Option<f64> = try {
+priv fn parse_cli_f64(text: str) -> Option<f64> {
+    try {
         .Some(std.num.parse_f64(text)?)
     } catch {
         std.Malformed { .. } => .None,
     }
-    if parsed is .None {
-        report_error("$flag needs a number, got '$text'")
-    }
-    parsed
 }
 
-priv fn parse_cli_u32(text: str, flag: str) -> Option<u32> needs { std.sys.Stdio } {
+priv fn parse_cli_u32(text: str) -> Option<u32> {
     let parsed: Option<u64> = try {
         .Some(std.num.parse_u64(text)?)
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => .None,
     }
     match parsed {
-        .None => {
-            report_error("$flag needs a non-negative integer, got '$text'")
-            .None
-        },
+        .None => .None,
         .Some(v) => {
             if v > 0xffff_ffffu64 {
-                report_error("$flag is out of range: '$text'")
                 return .None
             }
             .Some(v.to_u32())
