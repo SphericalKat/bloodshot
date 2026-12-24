@@ -1,0 +1,593 @@
+namespace bloodshot
+
+test "CLI help, version, and usage errors set exit codes and output streams" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let help_args: Vec<str> = ["--help"]
+        assert run_cli(help_args) == 0u8
+        let help_out = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("Usage:")
+        assert help_out.contains("bloodshot $VERSION")
+        assert help_out.contains("Commands:")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let short_help: Vec<str> = ["diff", "-h"]
+        assert run_cli(short_help) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let help_command: Vec<str> = ["help"]
+        assert run_cli(help_command) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Commands:")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let version_args: Vec<str> = ["--version"]
+        assert run_cli(version_args) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "bloodshot 0.1.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let short_version: Vec<str> = ["-V"]
+        assert run_cli(short_version) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "bloodshot 0.1.0\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let empty: Vec<str> = []
+        assert run_cli(empty) == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Usage:")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let unknown: Vec<str> = ["bogus"]
+        assert run_cli(unknown) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown command")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let bad_flag: Vec<str> = ["diff", "--bogus"]
+        assert run_cli(bad_flag) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown option")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let missing: Vec<str> = ["lint", "/missing.png"]
+        assert run_cli(missing) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot access")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "CLI diff reports pass and fail, writes JSON and artifacts, and honors masks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        cli_write_png("/expected.png", cli_expected_image())?
+        cli_write_png("/actual.png", cli_actual_image())?
+
+        let same_args: Vec<str> = ["diff", "/expected.png", "/expected.png"]
+        assert run_cli(same_args) == 0u8
+        let pass_out = std.sys.Stdio.Capture.stdout_text()?
+        assert pass_out.contains("PASS")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let diff_args: Vec<str> = ["diff", "/expected.png", "/actual.png"]
+        assert run_cli(diff_args) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("FAIL")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let json_args: Vec<str> = ["diff", "/expected.png", "/actual.png", "--json"]
+        assert run_cli(json_args) == 1u8
+        let json_text = std.sys.Stdio.Capture.stdout_text()?
+        let decoded: DiffResult = std.json.decode<DiffResult>(json_text)?
+        assert !decoded.passed
+        assert decoded.mismatched_pixels > 0u64
+        assert !decoded.dirty_regions.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let artifact_args: Vec<str> = [
+            "diff",
+            "/expected.png",
+            "/actual.png",
+            "--out-diff",
+            "/out/diff.png",
+            "--out-side-by-side",
+            "/out/side.png",
+            "--out-crops-dir",
+            "/out/crops",
+        ]
+        assert run_cli(artifact_args) == 1u8
+        let heatmap = load_image("/out/diff.png")?
+        assert heatmap.w == 16u32 && heatmap.h == 16u32
+        let side = load_image("/out/side.png")?
+        assert side.w == 48u32 && side.h == 16u32
+        let crop = load_image("/out/crops/crop_0.png")?
+        assert crop.w > 0u32 && crop.h > 0u32
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let masked_args: Vec<str> = ["diff", "/expected.png", "/actual.png", "--mask", "2,2,4,4"]
+        assert run_cli(masked_args) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("PASS")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let bad_number: Vec<str> = ["diff", "/expected.png", "/actual.png", "--max-delta-e", "abc"]
+        assert run_cli(bad_number) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs a number")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "CLI lint reports clean, blank, and wrong-theme results with JSON and overlay" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        cli_write_png("/clean.png", cli_clean_ui())?
+        cli_write_png("/blank.png", cli_solid_image(64u32, 64u32, 240u8, 240u8, 240u8))?
+
+        let clean_args: Vec<str> = ["lint", "/clean.png"]
+        assert run_cli(clean_args) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("PASS")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let blank_args: Vec<str> = ["lint", "/blank.png"]
+        assert run_cli(blank_args) == 1u8
+        let blank_out = std.sys.Stdio.Capture.stdout_text()?
+        assert blank_out.contains("FAIL")
+        assert blank_out.contains("blank-screen")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let json_args: Vec<str> = ["lint", "/blank.png", "--json"]
+        assert run_cli(json_args) == 1u8
+        let json_text = std.sys.Stdio.Capture.stdout_text()?
+        let decoded: LintResult = std.json.decode<LintResult>(json_text)?
+        assert !decoded.passed
+        assert !decoded.findings.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let theme_args: Vec<str> = [
+            "lint",
+            "/clean.png",
+            "--expect-theme",
+            "dark",
+            "--out-annotated",
+            "/out/lint.png",
+        ]
+        assert run_cli(theme_args) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("theme-palette")
+        let overlay = load_image("/out/lint.png")?
+        assert overlay.w == 120u32 && overlay.h == 80u32
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let bg_args: Vec<str> = ["lint", "/clean.png", "--expect-bg", "#ffffff"]
+        assert run_cli(bg_args) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("PASS")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let bad_theme: Vec<str> = ["lint", "/clean.png", "--expect-theme", "blue"]
+        assert run_cli(bad_theme) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("theme must be")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "CLI sequence detects flicker and passes smooth motion, and crop clamps to image bounds" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        cli_write_png("/dark.png", cli_solid_image(32u32, 32u32, 20u8, 20u8, 20u8))?
+        cli_write_png("/white.png", cli_solid_image(32u32, 32u32, 255u8, 255u8, 255u8))?
+
+        let flicker_args: Vec<str> = ["sequence", "/dark.png", "/white.png", "/dark.png"]
+        assert run_cli(flicker_args) == 1u8
+        let flicker_out = std.sys.Stdio.Capture.stdout_text()?
+        assert flicker_out.contains("FAIL")
+        assert flicker_out.contains("flicker")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let flicker_json_args: Vec<str> = ["sequence", "/dark.png", "/white.png", "/dark.png", "--json"]
+        assert run_cli(flicker_json_args) == 1u8
+        let json_text = std.sys.Stdio.Capture.stdout_text()?
+        let decoded: SequenceResult = std.json.decode<SequenceResult>(json_text)?
+        assert !decoded.passed
+        assert decoded.frame_count == 3u32
+        std.sys.Stdio.Capture.clear_stdout()
+
+        cli_write_png("/f0.png", cli_frame_with_block(100u32, 100u32, 10u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/f1.png", cli_frame_with_block(100u32, 100u32, 14u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/f2.png", cli_frame_with_block(100u32, 100u32, 18u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/f3.png", cli_frame_with_block(100u32, 100u32, 22u32, 40u32, 12u32, 12u32))?
+        let smooth_args: Vec<str> = [
+            "sequence",
+            "/f0.png",
+            "/f1.png",
+            "/f2.png",
+            "/f3.png",
+            "--expect-change",
+        ]
+        assert run_cli(smooth_args) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("PASS")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        cli_write_png("/crop_src.png", cli_solid_image(32u32, 32u32, 10u8, 20u8, 30u8))?
+        let crop_args: Vec<str> = [
+            "crop",
+            "/crop_src.png",
+            "24,20,16,16",
+            "--out",
+            "/out/crop.png",
+            "--pad",
+            "4",
+        ]
+        assert run_cli(crop_args) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("wrote /out/crop.png")
+        let cropped = load_image("/out/crop.png")?
+        assert cropped.w == 12u32 && cropped.h == 16u32
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let crop_missing_out: Vec<str> = ["crop", "/crop_src.png", "1,1,4,4"]
+        assert run_cli(crop_missing_out) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--out")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let crop_bad_rect: Vec<str> = ["crop", "/crop_src.png", "1,2,3", "--out", "/out/bad.png"]
+        assert run_cli(crop_bad_rect) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("rect must be")
+        std.sys.Stdio.Capture.clear_stderr()
+    }
+}
+
+test "MCP initialize negotiates versions, ignores notifications, and lists tools" {
+    provide { std.sys.MemFs } {
+        let init_25 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
+        let resp_25 = handle_mcp_line(init_25) ?? ""
+        assert resp_25.contains("\"id\":1")
+        let raw_25 = mcp_result_raw(resp_25)
+        let cur_25 = std.json.Cursor.new(raw_25)
+        assert cur_25.opt_str("protocolVersion")? == .Some("2025-11-25")
+        let server_info = cur_25.field("serverInfo")?
+        assert server_info.opt_str("name")? == .Some("bloodshot")
+        assert server_info.opt_str("version")? == .Some("0.1.0")
+        let caps = cur_25.field("capabilities")?
+        let tools = caps.field("tools")?
+        assert tools.opt_str("unused")? is .None
+
+        let init_24 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+        let raw_24 = mcp_result_raw(handle_mcp_line(init_24) ?? "")
+        let cur_24 = std.json.Cursor.new(raw_24)
+        assert cur_24.opt_str("protocolVersion")? == .Some("2024-11-05")
+
+        let init_18 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"
+        let raw_18 = mcp_result_raw(handle_mcp_line(init_18) ?? "")
+        let cur_18 = std.json.Cursor.new(raw_18)
+        assert cur_18.opt_str("protocolVersion")? == .Some("2025-06-18")
+
+        let init_old = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}"
+        let raw_old = mcp_result_raw(handle_mcp_line(init_old) ?? "")
+        let cur_old = std.json.Cursor.new(raw_old)
+        assert cur_old.opt_str("protocolVersion")? == .Some("2025-11-25")
+
+        let init_default = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\"}"
+        let raw_default = mcp_result_raw(handle_mcp_line(init_default) ?? "")
+        let cur_default = std.json.Cursor.new(raw_default)
+        assert cur_default.opt_str("protocolVersion")? == .Some("2025-11-25")
+
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert handle_mcp_line(note) is .None
+        assert handle_mcp_line("   \r") is .None
+
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}"
+        assert mcp_result_raw(handle_mcp_line(ping) ?? "") == "{}"
+
+        let list_line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}"
+        let list_raw = mcp_result_raw(handle_mcp_line(list_line) ?? "")
+        assert list_raw.contains("bloodshot_diff")
+        assert list_raw.contains("bloodshot_lint")
+        assert list_raw.contains("bloodshot_sequence")
+        assert list_raw.contains("bloodshot_crop")
+        let list_cur = std.json.Cursor.new(list_raw)
+        let tools_field = list_cur.field("tools")?
+        let first_tool = tools_field.index(0u64)?
+        assert first_tool.opt_str("name")? == .Some("bloodshot_diff")
+
+        let unknown = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"bogus\"}"
+        assert mcp_error_code(handle_mcp_line(unknown) ?? "") == -32601
+        assert mcp_error_code(handle_mcp_line("{not json") ?? "") == -32700
+
+        let missing_params = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\"}"
+        assert mcp_error_code(handle_mcp_line(missing_params) ?? "") == -32602
+        let missing_name = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{}}"
+        assert mcp_error_code(handle_mcp_line(missing_name) ?? "") == -32602
+
+        let batch = "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
+        let batch_resp = handle_mcp_line(batch) ?? ""
+        assert batch_resp.starts_with("[")
+        assert batch_resp.contains("\"id\":11")
+        assert !batch_resp.contains("notifications/initialized")
+        let note_batch = "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
+        assert handle_mcp_line(note_batch) is .None
+    }
+}
+
+test "MCP tools/call runs diff, lint, sequence, and crop and writes artifacts" {
+    provide { std.sys.MemFs } {
+        cli_write_png("/expected.png", cli_expected_image())?
+        cli_write_png("/actual.png", cli_actual_image())?
+        cli_write_png("/clean.png", cli_clean_ui())?
+        cli_write_png("/blank.png", cli_solid_image(64u32, 64u32, 240u8, 240u8, 240u8))?
+        cli_write_png("/dark.png", cli_solid_image(32u32, 32u32, 20u8, 20u8, 20u8))?
+        cli_write_png("/white.png", cli_solid_image(32u32, 32u32, 255u8, 255u8, 255u8))?
+        cli_write_png("/f0.png", cli_frame_with_block(100u32, 100u32, 10u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/f1.png", cli_frame_with_block(100u32, 100u32, 14u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/f2.png", cli_frame_with_block(100u32, 100u32, 18u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/f3.png", cli_frame_with_block(100u32, 100u32, 22u32, 40u32, 12u32, 12u32))?
+        cli_write_png("/crop_src.png", cli_solid_image(32u32, 32u32, 10u8, 20u8, 30u8))?
+
+        let diff_result = mcp_call_tool(
+            1u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/actual.png\",\"out_diff_path\":\"/mcp/diff.png\",\"out_side_by_side_path\":\"/mcp/side.png\",\"out_crops_dir\":\"/mcp/crops\"}",
+        )
+        assert mcp_tool_is_error(diff_result)? == false
+        let diff_text = mcp_tool_text(diff_result)?
+        let diff: DiffResult = std.json.decode<DiffResult>(diff_text)?
+        assert !diff.passed
+        assert diff.mismatched_pixels > 0u64
+        let heatmap = load_image("/mcp/diff.png")?
+        assert heatmap.w == 16u32 && heatmap.h == 16u32
+        let side = load_image("/mcp/side.png")?
+        assert side.w == 48u32 && side.h == 16u32
+        let region_crop = load_image("/mcp/crops/region_0.png")?
+        assert region_crop.w > 0u32 && region_crop.h > 0u32
+
+        let same_result = mcp_call_tool(
+            2u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/expected.png\"}",
+        )
+        assert mcp_tool_is_error(same_result)? == false
+        let same: DiffResult = std.json.decode<DiffResult>(mcp_tool_text(same_result)?)?
+        assert same.passed
+
+        let masked_result = mcp_call_tool(
+            3u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/actual.png\",\"masks\":[\"2,2,4,4\"]}",
+        )
+        assert mcp_tool_is_error(masked_result)? == false
+        let masked: DiffResult = std.json.decode<DiffResult>(mcp_tool_text(masked_result)?)?
+        assert masked.passed
+
+        let lint_ok = mcp_call_tool(4u64, "bloodshot_lint", "{\"image_path\":\"/clean.png\"}")
+        assert mcp_tool_is_error(lint_ok)? == false
+        let lint_pass: LintResult = std.json.decode<LintResult>(mcp_tool_text(lint_ok)?)?
+        assert lint_pass.passed
+
+        let lint_bad = mcp_call_tool(
+            5u64,
+            "bloodshot_lint",
+            "{\"image_path\":\"/blank.png\",\"expect_theme\":\"dark\",\"out_annotated_path\":\"/mcp/lint.png\"}",
+        )
+        assert mcp_tool_is_error(lint_bad)? == false
+        let lint_fail: LintResult = std.json.decode<LintResult>(mcp_tool_text(lint_bad)?)?
+        assert !lint_fail.passed
+        let overlay = load_image("/mcp/lint.png")?
+        assert overlay.w == 64u32 && overlay.h == 64u32
+
+        let seq_pass = mcp_call_tool(
+            6u64,
+            "bloodshot_sequence",
+            "{\"paths\":[\"/f0.png\",\"/f1.png\",\"/f2.png\",\"/f3.png\"],\"expect_change\":true}",
+        )
+        assert mcp_tool_is_error(seq_pass)? == false
+        let seq_ok: SequenceResult = std.json.decode<SequenceResult>(mcp_tool_text(seq_pass)?)?
+        assert seq_ok.passed
+
+        let seq_fail = mcp_call_tool(
+            7u64,
+            "bloodshot_sequence",
+            "{\"paths\":[\"/dark.png\",\"/white.png\",\"/dark.png\"],\"stutter_frames\":3}",
+        )
+        assert mcp_tool_is_error(seq_fail)? == false
+        let seq_bad: SequenceResult = std.json.decode<SequenceResult>(mcp_tool_text(seq_fail)?)?
+        assert !seq_bad.passed
+
+        let crop_result = mcp_call_tool(
+            8u64,
+            "bloodshot_crop",
+            "{\"image_path\":\"/crop_src.png\",\"rect\":\"24,20,16,16\",\"out_path\":\"/mcp/crop.png\",\"pad\":4}",
+        )
+        assert mcp_tool_is_error(crop_result)? == false
+        let crop_text = mcp_tool_text(crop_result)?
+        let crop_cur = std.json.Cursor.new(crop_text)
+        assert crop_cur.opt_str("out_path")? == .Some("/mcp/crop.png")
+        let cropped = load_image("/mcp/crop.png")?
+        assert cropped.w == 12u32 && cropped.h == 16u32
+    }
+}
+
+test "MCP tools/call turns missing files, bad arguments, and unknown tools into tool errors" {
+    provide { std.sys.MemFs } {
+        let missing = mcp_call_tool(1u64, "bloodshot_lint", "{\"image_path\":\"/missing.png\"}")
+        assert mcp_tool_is_error(missing)? == true
+        assert mcp_tool_text(missing)?.contains("cannot access")
+
+        let unknown = mcp_call_tool(2u64, "bloodshot_nope", "{}")
+        assert mcp_tool_is_error(unknown)? == true
+        assert mcp_tool_text(unknown)?.contains("unknown tool")
+
+        let bad_args = mcp_call_tool(3u64, "bloodshot_crop", "{\"image_path\":\"/missing.png\"}")
+        assert mcp_tool_is_error(bad_args)? == true
+        assert mcp_tool_text(bad_args)?.contains("missing required argument")
+
+        let bad_number = mcp_call_tool(
+            4u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/missing.png\",\"actual_path\":\"/missing.png\",\"max_delta_e\":\"nope\"}",
+        )
+        assert mcp_tool_is_error(bad_number)? == true
+
+        let bad_rect = mcp_call_tool(
+            5u64,
+            "bloodshot_crop",
+            "{\"image_path\":\"/missing.png\",\"rect\":\"1,2\",\"out_path\":\"/x.png\"}",
+        )
+        assert mcp_tool_is_error(bad_rect)? == true
+        assert mcp_tool_text(bad_rect)?.contains("rect must be")
+
+        let missing_args = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\"}}"
+        let result_raw = mcp_result_raw(handle_mcp_line(missing_args) ?? "")
+        assert mcp_tool_is_error(result_raw)? == true
+        assert mcp_tool_text(result_raw)?.contains("missing required argument")
+    }
+}
+
+test "MCP stdio loop answers piped requests and stays silent on notifications" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        cli_write_png("/expected.png", cli_expected_image())?
+        cli_write_png("/actual.png", cli_actual_image())?
+        let call_line = mcp_tools_call_line(
+            4u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/actual.png\"}",
+        )
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\r\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}\n$call_line\n"
+        std.sys.Stdio.Capture.feed_text(input)
+        run_mcp_stdio()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        let lines = out.trim().split("\n")
+        assert lines.len() == 4u64
+        let init_raw = mcp_result_raw(lines[0])
+        let init_cur = std.json.Cursor.new(init_raw)
+        assert init_cur.opt_str("protocolVersion")? == .Some("2025-11-25")
+        assert mcp_result_raw(lines[1]) == "{}"
+        assert mcp_result_raw(lines[2]).contains("bloodshot_diff")
+        let tool_raw = mcp_result_raw(lines[3])
+        assert mcp_tool_is_error(tool_raw)? == false
+        let tool_diff: DiffResult = std.json.decode<DiffResult>(mcp_tool_text(tool_raw)?)?
+        assert !tool_diff.passed
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        run_mcp_stdio()?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")
+        run_mcp_stdio()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        assert mcp_result_raw(out.trim()) == "{}"
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}\n")
+        let args: Vec<str> = ["mcp"]
+        assert run_cli(args) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert mcp_result_raw(out.trim()) == "{}"
+    }
+}
+
+priv fn mcp_tools_call_line(id: u64, tool: str, args_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args_json}}"
+}
+
+priv fn mcp_call_tool(id: u64, tool: str, args_json: str) -> str needs { std.sys.Fs } {
+    let line = mcp_tools_call_line(id, tool, args_json)
+    let response = handle_mcp_line(line) ?? ""
+    mcp_result_raw(response)
+}
+
+priv fn mcp_result_raw(response_line: str) -> str {
+    let parsed: Option<jsonrpc.Response> = try {
+        .Some(jsonrpc.parse_response(response_line)?)
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+    match parsed {
+        .Some(resp) => match resp.outcome {
+            .Result { raw } => raw,
+            .Error { .. } => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn mcp_error_code(response_line: str) -> i32 {
+    let parsed: Option<jsonrpc.Response> = try {
+        .Some(jsonrpc.parse_response(response_line)?)
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+    match parsed {
+        .Some(resp) => match resp.outcome {
+            .Error { error } => error.code,
+            .Result { .. } => 0,
+        },
+        .None => 0,
+    }
+}
+
+priv fn mcp_tool_is_error(result_raw: str) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(result_raw)
+    cur.opt_bool("isError")? ?? true
+}
+
+priv fn mcp_tool_text(result_raw: str) -> str fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(result_raw)
+    let content = cur.field("content")?
+    let first = content.index(0u64)?
+    first.opt_str("text")? ?? ""
+}
+
+priv fn cli_solid_image(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let pixels = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let img = image.Image { w, h, pixels }
+    cli_fill_rect(mut img, 0u32, 0u32, w, h, r, g, b)
+    img
+}
+
+priv fn cli_fill_rect(mut img: image.Image, x: u32, y: u32, w: u32, h: u32, r: u8, g: u8, b: u8) {
+    let px = img.pixels.view_of_mut()
+    let x_end = x + w
+    let y_end = y + h
+    let py = y
+    while py < y_end {
+        let cx = x
+        while cx < x_end {
+            let at = (py.to_u64() * img.w.to_u64() + cx.to_u64()) * 4u64
+            px[at] = r
+            px[at + 1u64] = g
+            px[at + 2u64] = b
+            px[at + 3u64] = 255u8
+            cx += 1u32
+        }
+        py += 1u32
+    }
+}
+
+priv fn cli_clean_ui() -> image.Image {
+    let img = cli_solid_image(120u32, 80u32, 255u8, 255u8, 255u8)
+    cli_fill_rect(mut img, 20u32, 20u32, 30u32, 20u32, 26u8, 26u8, 26u8)
+    cli_fill_rect(mut img, 70u32, 20u32, 30u32, 20u32, 26u8, 26u8, 26u8)
+    img
+}
+
+priv fn cli_expected_image() -> image.Image {
+    cli_solid_image(16u32, 16u32, 20u8, 20u8, 20u8)
+}
+
+priv fn cli_actual_image() -> image.Image {
+    let img = cli_expected_image()
+    cli_fill_rect(mut img, 2u32, 2u32, 4u32, 4u32, 255u8, 255u8, 255u8)
+    img
+}
+
+priv fn cli_frame_with_block(
+    w: u32,
+    h: u32,
+    bx: u32,
+    by: u32,
+    bw: u32,
+    bh: u32,
+) -> image.Image {
+    let img = cli_solid_image(w, h, 20u8, 20u8, 20u8)
+    cli_fill_rect(mut img, bx, by, bw, bh, 255u8, 255u8, 255u8)
+    img
+}
+
+priv fn cli_write_png(path: str, img: image.Image) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let bytes = image.png_encode(img)?
+    std.sys.Fs.write(path, bytes)?
+}

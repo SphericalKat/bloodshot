@@ -1,13 +1,604 @@
 namespace bloodshot
 
-pub fn greet() -> str {
-    "hello from bloodshot\n"
+/// Package binary entrypoint (`package.blood` `entry: "bloodshot.main"`).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args().view_of())
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Runs the CLI given `args` (where `args[0]` is the subcommand or flag, matching `std.os.args()`).
+/// Exit codes:
+/// - `0`: command succeeded and all visual assertions passed (or `--help` / `-h` / `--version` / `mcp` clean EOF).
+/// - `1`: visual assertion failed (`DiffResult.passed == false`, `LintResult.passed == false`, or `SequenceResult.passed == false`).
+/// - `2`: CLI usage error, invalid flag/argument, or file I/O / image decode/encode error.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2u8
+    }
+    let code: u8 = try {
+        dispatch_cli(args)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            report_error(std.sys.IoKind.message(kind))
+            2u8
+        },
+    }
+    code
 }
 
-test "greets" {
-    assert greet() == "hello from bloodshot\n"
+priv fn dispatch_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if wants_help(args) {
+        std.sys.Stdio.write_out(usage_text())?
+        return 0u8
+    }
+    let first = args[0]
+    if first == "--version" || first == "-V" {
+        std.sys.Stdio.write_out("bloodshot $VERSION\n")?
+        return 0u8
+    }
+    let rest = args[1u64..args.len()]
+    if first == "diff" {
+        return run_diff_command(rest)?
+    }
+    if first == "lint" {
+        return run_lint_command(rest)?
+    }
+    if first == "sequence" {
+        return run_sequence_command(rest)?
+    }
+    if first == "crop" {
+        return run_crop_command(rest)?
+    }
+    if first == "mcp" {
+        return run_mcp_command(rest)
+    }
+    report_error("unknown command '$first'")
+    2u8
+}
+
+priv fn run_diff_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let expected = ""
+    let actual = ""
+    let has_expected = false
+    let has_actual = false
+    let config = DiffConfig.default()
+    let out_diff: Option<str> = .None
+    let out_side: Option<str> = .None
+    let out_crops: Option<str> = .None
+    let json_output = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json_output = true
+            i += 1u64
+            continue
+        }
+        if arg == "--max-delta-e" || arg == "--max-mismatch-pct" || arg == "--mask" || arg == "--max-shift" || arg == "--out-diff" || arg == "--out-side-by-side" || arg == "--out-crops-dir" {
+            if i + 1u64 >= args.len() {
+                report_error("$arg needs a value")
+                return 2u8
+            }
+            let value = args[i + 1u64]
+            if arg == "--max-delta-e" {
+                let parsed = parse_cli_f64(value, arg)
+                if parsed is .Some(v) {
+                    config.max_delta_e = v
+                } else {
+                    return 2u8
+                }
+            } else if arg == "--max-mismatch-pct" {
+                let parsed = parse_cli_f64(value, arg)
+                if parsed is .Some(v) {
+                    config.max_mismatch_pct = v
+                } else {
+                    return 2u8
+                }
+            } else if arg == "--mask" {
+                let mask: Mask = try {
+                    parse_mask(value)?
+                } catch {
+                    e => {
+                        report_error(e.message())
+                        return 2u8
+                    },
+                }
+                config.ignore_masks.push(mask.rect)
+            } else if arg == "--max-shift" {
+                let parsed = parse_cli_u32(value, arg)
+                if parsed is .Some(v) {
+                    config.max_shift = v
+                } else {
+                    return 2u8
+                }
+            } else if arg == "--out-diff" {
+                out_diff = .Some(value.clone())
+            } else if arg == "--out-side-by-side" {
+                out_side = .Some(value.clone())
+            } else {
+                out_crops = .Some(value.clone())
+            }
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") {
+            report_error("unknown option '$arg'")
+            return 2u8
+        }
+        if !has_expected {
+            expected = arg.clone()
+            has_expected = true
+        } else if !has_actual {
+            actual = arg.clone()
+            has_actual = true
+        } else {
+            report_error("diff takes two image paths")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if !has_expected || !has_actual {
+        report_error("diff needs an expected path and an actual path")
+        return 2u8
+    }
+    let request = DiffRequest {
+        expected_path: expected,
+        actual_path: actual,
+        config,
+        out_diff_path: out_diff,
+        out_side_by_side_path: out_side,
+        out_crops_dir: out_crops,
+        crop_prefix: "crop",
+    }
+    let result: DiffResult = try {
+        execute_diff(request)?
+    } catch {
+        e => {
+            report_error(e.message())
+            return 2u8
+        },
+    }
+    if json_output {
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    } else {
+        std.sys.Stdio.write_out(format_diff_report(result))?
+    }
+    if result.passed {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn run_lint_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let image_path = ""
+    let has_image = false
+    let config = LintConfig.default()
+    let out_annotated: Option<str> = .None
+    let json_output = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json_output = true
+            i += 1u64
+            continue
+        }
+        if arg == "--min-contrast" || arg == "--expect-theme" || arg == "--expect-bg" || arg == "--out-annotated" {
+            if i + 1u64 >= args.len() {
+                report_error("$arg needs a value")
+                return 2u8
+            }
+            let value = args[i + 1u64]
+            if arg == "--min-contrast" {
+                let parsed = parse_cli_f64(value, arg)
+                if parsed is .Some(v) {
+                    config.min_contrast = v
+                } else {
+                    return 2u8
+                }
+            } else if arg == "--expect-theme" {
+                let theme: ThemeKind = try {
+                    parse_theme_kind(value)?
+                } catch {
+                    e => {
+                        report_error(e.message())
+                        return 2u8
+                    },
+                }
+                config.expect_theme = .Some(theme)
+            } else if arg == "--expect-bg" {
+                let bg: Rgb8 = try {
+                    parse_hex_rgb(value)?
+                } catch {
+                    e => {
+                        report_error(e.message())
+                        return 2u8
+                    },
+                }
+                config.expect_bg = .Some(bg)
+            } else {
+                out_annotated = .Some(value.clone())
+            }
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") {
+            report_error("unknown option '$arg'")
+            return 2u8
+        }
+        if has_image {
+            report_error("lint takes one image path")
+            return 2u8
+        }
+        image_path = arg.clone()
+        has_image = true
+        i += 1u64
+    }
+    if !has_image {
+        report_error("lint needs an image path")
+        return 2u8
+    }
+    let request = LintRequest { image_path, config, out_annotated_path: out_annotated }
+    let result: LintResult = try {
+        execute_lint(request)?
+    } catch {
+        e => {
+            report_error(e.message())
+            return 2u8
+        },
+    }
+    if json_output {
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    } else {
+        std.sys.Stdio.write_out(format_lint_report(result))?
+    }
+    if result.passed {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn run_sequence_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let config = SequenceConfig.default()
+    let json_output = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json_output = true
+            i += 1u64
+            continue
+        }
+        if arg == "--expect-change" {
+            config.expect_change = true
+            i += 1u64
+            continue
+        }
+        if arg == "--flash-threshold" || arg == "--stutter-frames" {
+            if i + 1u64 >= args.len() {
+                report_error("$arg needs a value")
+                return 2u8
+            }
+            let value = args[i + 1u64]
+            if arg == "--flash-threshold" {
+                let parsed = parse_cli_f64(value, arg)
+                if parsed is .Some(v) {
+                    config.flash_threshold = v
+                } else {
+                    return 2u8
+                }
+            } else {
+                let parsed = parse_cli_u32(value, arg)
+                if parsed is .Some(v) {
+                    config.stutter_frames = v
+                } else {
+                    return 2u8
+                }
+            }
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") {
+            report_error("unknown option '$arg'")
+            return 2u8
+        }
+        paths.push(arg.clone())
+        i += 1u64
+    }
+    if paths.is_empty() {
+        report_error("sequence needs at least one frame path")
+        return 2u8
+    }
+    let request = SequenceRequest { paths, config }
+    let result: SequenceResult = try {
+        execute_sequence(request)?
+    } catch {
+        e => {
+            report_error(e.message())
+            return 2u8
+        },
+    }
+    if json_output {
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    } else {
+        std.sys.Stdio.write_out(format_sequence_report(result))?
+    }
+    if result.passed {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn run_crop_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let image_path = ""
+    let rect_text = ""
+    let has_image = false
+    let has_rect = false
+    let out_path: Option<str> = .None
+    let pad: u32 = 0u32
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--out" || arg == "--pad" {
+            if i + 1u64 >= args.len() {
+                report_error("$arg needs a value")
+                return 2u8
+            }
+            let value = args[i + 1u64]
+            if arg == "--out" {
+                out_path = .Some(value.clone())
+            } else {
+                let parsed = parse_cli_u32(value, arg)
+                if parsed is .Some(v) {
+                    pad = v
+                } else {
+                    return 2u8
+                }
+            }
+            i += 2u64
+            continue
+        }
+        if arg.starts_with("-") {
+            report_error("unknown option '$arg'")
+            return 2u8
+        }
+        if !has_image {
+            image_path = arg.clone()
+            has_image = true
+        } else if !has_rect {
+            rect_text = arg.clone()
+            has_rect = true
+        } else {
+            report_error("crop takes an image path and a rect")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if !has_image || !has_rect {
+        report_error("crop needs an image path and a rect as x,y,w,h")
+        return 2u8
+    }
+    let destination: str = match out_path {
+        .Some(path) => path,
+        .None => {
+            report_error("crop needs --out PATH")
+            return 2u8
+        },
+    }
+    let rect: Rect = try {
+        parse_rect(rect_text)?
+    } catch {
+        e => {
+            report_error(e.message())
+            return 2u8
+        },
+    }
+    let request = CropRequest { image_path, rect, pad, out_path: destination }
+    let saved_path: str = try {
+        execute_crop(move request)?
+    } catch {
+        e => {
+            report_error(e.message())
+            return 2u8
+        },
+    }
+    std.sys.Stdio.write_out("wrote $saved_path\n")?
+    0u8
+}
+
+priv fn run_mcp_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !args.is_empty() {
+        report_error("mcp takes no arguments")
+        return 2u8
+    }
+    let code: u8 = try {
+        run_mcp_stdio()?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            report_error(std.sys.IoKind.message(kind))
+            2u8
+        },
+    }
+    code
+}
+
+priv fn wants_help(args: [str]) -> bool {
+    if args[0] == "help" {
+        return true
+    }
+    for arg in args {
+        if arg == "--help" || arg == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cli_f64(text: str, flag: str) -> Option<f64> needs { std.sys.Stdio } {
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .None {
+        report_error("$flag needs a number, got '$text'")
+    }
+    parsed
+}
+
+priv fn parse_cli_u32(text: str, flag: str) -> Option<u32> needs { std.sys.Stdio } {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .None => {
+            report_error("$flag needs a non-negative integer, got '$text'")
+            .None
+        },
+        .Some(v) => {
+            if v > 0xffff_ffffu64 {
+                report_error("$flag is out of range: '$text'")
+                return .None
+            }
+            .Some(v.to_u32())
+        },
+    }
+}
+
+priv fn report_error(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $message")
+}
+
+priv fn format_diff_report(result: view DiffResult) -> str {
+    let s = ""
+    if result.passed {
+        s.push("PASS")
+    } else {
+        s.push("FAIL")
+    }
+    s.push("\nsummary: ${result.summary}\n")
+    s.push("expected: ${result.expected_w}x${result.expected_h}, actual: ${result.actual_w}x${result.actual_h}\n")
+    s.push("pixels: compared ${result.compared_pixels}, masked ${result.masked_pixels}, mismatched ${result.mismatched_pixels} (${result.mismatch_pct}%)\n")
+    s.push("delta E: mean ${result.mean_delta_e}, max ${result.max_delta_e}\n")
+    s.push("dirty regions: ${result.dirty_regions.len()}\n")
+    let i: u64 = 0u64
+    while i < result.dirty_regions.len() {
+        let r = result.dirty_regions[i]
+        s.push("  [$i] x=${r.x}, y=${r.y}, w=${r.w}, h=${r.h}\n")
+        i += 1u64
+    }
+    if result.shift is .Some(shift) {
+        s.push("shift: dx=${shift.dx}, dy=${shift.dy}, confidence=${shift.confidence}\n")
+    }
+    s
+}
+
+priv fn format_lint_report(result: view LintResult) -> str {
+    let s = ""
+    if result.passed {
+        s.push("PASS")
+    } else {
+        s.push("FAIL")
+    }
+    s.push("\nsize: ${result.width}x${result.height}\n")
+    s.push("findings: ${result.findings.len()}\n")
+    let i: u64 = 0u64
+    while i < result.findings.len() {
+        let finding = result.findings[i]
+        let severity = match finding.severity {
+            .Warning => "warning",
+            .Error => "error",
+        }
+        s.push("  [$i] $severity ${finding.rule}: ${finding.message}\n")
+        if finding.rect is .Some(rect) {
+            s.push("      rect: x=${rect.x}, y=${rect.y}, w=${rect.w}, h=${rect.h}\n")
+        }
+        if finding.measured is .Some(measured) {
+            s.push("      measured: $measured\n")
+        }
+        if finding.threshold is .Some(threshold) {
+            s.push("      threshold: $threshold\n")
+        }
+        i += 1u64
+    }
+    s
+}
+
+priv fn format_sequence_report(result: view SequenceResult) -> str {
+    let s = ""
+    if result.passed {
+        s.push("PASS")
+    } else {
+        s.push("FAIL")
+    }
+    s.push("\nframes: ${result.frame_count} (${result.width}x${result.height})\n")
+    s.push("findings: ${result.findings.len()}\n")
+    let i: u64 = 0u64
+    while i < result.findings.len() {
+        let finding = result.findings[i]
+        s.push("  [$i] ${finding.rule}: ${finding.message} (frames ${finding.frame_start} to ${finding.frame_end})\n")
+        i += 1u64
+    }
+    s.push("deltas: ${result.deltas.len()}\n")
+    let d: u64 = 0u64
+    while d < result.deltas.len() {
+        let delta = result.deltas[d]
+        s.push("  frame ${delta.from_frame} to ${delta.to_frame}: changed ${delta.changed_pct}%, mean delta E ${delta.mean_delta_e}, max ${delta.max_delta_e}\n")
+        d += 1u64
+    }
+    s
+}
+
+priv fn usage_text() -> str {
+    let s = ""
+    s.push("bloodshot $VERSION\n\n")
+    s.push("Usage:\n")
+    s.push("  bloodshot <command> [options]\n\n")
+    s.push("Commands:\n")
+    s.push("  diff <expected> <actual>   Compare two images and report differences.\n")
+    s.push("  lint <image>               Check one image for common visual problems.\n")
+    s.push("  sequence <file>...         Check a frame sequence for motion problems.\n")
+    s.push("  crop <image> <x,y,w,h>     Crop a region and save it as a PNG.\n")
+    s.push("  mcp                        Run the MCP server on standard input and output.\n")
+    s.push("  help                       Show this help text.\n\n")
+    s.push("Diff options:\n")
+    s.push("  --max-delta-e F            Largest allowed color difference per pixel (default 0.02).\n")
+    s.push("  --max-mismatch-pct F       Largest allowed percentage of differing pixels (default 0).\n")
+    s.push("  --mask x,y,w,h             Ignore a rectangle. Repeat to add more.\n")
+    s.push("  --max-shift N              Largest shift to check in pixels (default 16).\n")
+    s.push("  --out-diff PATH            Write the annotated diff heatmap PNG.\n")
+    s.push("  --out-side-by-side PATH    Write the expected, actual, and heatmap PNG.\n")
+    s.push("  --out-crops-dir DIR        Write a padded PNG crop for each dirty region.\n")
+    s.push("  --json                     Print the result as JSON.\n\n")
+    s.push("Lint options:\n")
+    s.push("  --min-contrast F           Smallest allowed contrast ratio (default 4.5).\n")
+    s.push("  --expect-theme dark|light  Require a dark or light theme.\n")
+    s.push("  --expect-bg #RRGGBB        Require a background color.\n")
+    s.push("  --out-annotated PATH       Write the annotated overlay PNG.\n")
+    s.push("  --json                     Print the result as JSON.\n\n")
+    s.push("Sequence options:\n")
+    s.push("  --expect-change            Require the sequence to show a visible change.\n")
+    s.push("  --flash-threshold F        Smallest brightness jump that counts as a flash.\n")
+    s.push("  --stutter-frames N         Number of repeated frames that counts as a stutter.\n")
+    s.push("  --json                     Print the result as JSON.\n\n")
+    s.push("Crop options:\n")
+    s.push("  --out PATH                 Write the cropped PNG to this path.\n")
+    s.push("  --pad N                    Add N pixels of padding around the region.\n\n")
+    s.push("Other options:\n")
+    s.push("  --help, -h                 Show this help text.\n")
+    s.push("  --version, -V              Show the version.\n\n")
+    s.push("Exit codes:\n")
+    s.push("  0  Passed or succeeded.\n")
+    s.push("  1  Visual check failed.\n")
+    s.push("  2  Usage, argument, or file error.\n")
+    s
 }
