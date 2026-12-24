@@ -34,7 +34,7 @@ pub fn render_diff_heatmap_image(
                 let eb = epx[e_at + 2u64]
                 let ea = epx[e_at + 3u64]
                 let base = dimmed_base(er, eg, eb)
-                if in_ignore_mask(config.ignore_masks, x.to_u32(), y.to_u32()) {
+                if is_masked(config.ignore_masks, x.to_u32(), y.to_u32()) {
                     put_rgb(mut out, at, mask_tint(base))
                 } else {
                     let a_at = (y * aw + x) * 4u64
@@ -42,17 +42,14 @@ pub fn render_diff_heatmap_image(
                     let ag = apx[a_at + 1u64]
                     let ab = apx[a_at + 2u64]
                     let aa = apx[a_at + 3u64]
-                    let any_differs = er != ar || eg != ag || eb != ab || ea != aa
-                    let max_channel_delta = std.num.max<u32>(
-                        std.num.max<u32>(abs_diff(er, ar), abs_diff(eg, ag)),
-                        std.num.max<u32>(abs_diff(eb, ab), abs_diff(ea, aa)),
-                    )
+                    let max_channel_delta = max_rgba_delta(er, eg, eb, ea, ar, ag, ab, aa)
+                    let any_differs = max_channel_delta != 0u8
                     let de = if any_differs {
                         oklab_delta_e(rgba_to_oklab(er, eg, eb, ea), rgba_to_oklab(ar, ag, ab, aa))
                     } else {
                         0.0
                     }
-                    let mismatched = (config.max_delta_e == 0.0 && any_differs) || (max_channel_delta > 1u32 && de > config.max_delta_e)
+                    let mismatched = (config.max_delta_e == 0.0 && any_differs) || (max_channel_delta > 1u8 && de > config.max_delta_e)
                     if mismatched {
                         put_rgb(mut out, at, heat_color(de))
                     } else {
@@ -91,6 +88,9 @@ pub fn render_side_by_side(
     validate_image(actual, "actual")?
     validate_image(heatmap, "heatmap")?
     let out_w = expected.w.to_u64() + actual.w.to_u64() + heatmap.w.to_u64()
+    if out_w > 0xffff_ffffu64 {
+        fail BloodshotError.Encode { message: "combined image width is too large" }
+    }
     let out_h = std.num.max<u32>(expected.h, std.num.max<u32>(actual.h, heatmap.h))
     let out = Vec.zeroed_u8(out_w * out_h.to_u64() * 4u64)
     fill_canvas(mut out, out_w, out_h.to_u64(), canvas_background())
@@ -165,15 +165,7 @@ priv fn validate_image(img: view image.Image, name: str) fails { BloodshotError 
 }
 
 priv fn encode_png(img: image.Image) -> Vec<u8> fails { BloodshotError } {
-    try { image.png_encode(img)? } catch { e => fail BloodshotError.Encode { message: image_error_text(e) } }
-}
-
-priv fn image_error_text(err: image.Error) -> str {
-    match err {
-        .Malformed => "malformed RGBA pixel data",
-        .Unsupported => "image format is not supported",
-        .PixelLimit { w, h } => "image is too large ($w x $h pixels)",
-    }
+    try { image.png_encode(img)? } catch { e => fail BloodshotError.Encode { message: image_error_message(e) } }
 }
 
 priv fn overhang_color() -> Rgb8 {
@@ -215,19 +207,6 @@ priv fn heat_color(de: f64) -> Rgb8 {
         g: (180.0 - 148.0 * t).to_u8(),
         b: (64.0 * t).to_u8(),
     }
-}
-
-priv fn abs_diff(a: u8, b: u8) -> u32 {
-    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
-}
-
-priv fn in_ignore_mask(masks: [Rect], px: u32, py: u32) -> bool {
-    for r in masks {
-        if r.contains(px, py) {
-            return true
-        }
-    }
-    false
 }
 
 priv fn draw_outline(mut dst: Vec<u8>, canvas_w: u64, canvas_h: u64, rect: Rect, thickness: u64, color: Rgb8) {

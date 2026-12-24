@@ -83,7 +83,7 @@ priv fn run_diff_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             }
             let value = args[i + 1u64]
             if arg == "--max-delta-e" {
-                let parsed = parse_cli_f64(value)
+                let parsed = parse_finite_f64(value)
                 if parsed is .Some(v) {
                     config.max_delta_e = v
                 } else {
@@ -91,7 +91,7 @@ priv fn run_diff_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
                     return 2u8
                 }
             } else if arg == "--max-mismatch-pct" {
-                let parsed = parse_cli_f64(value)
+                let parsed = parse_finite_f64(value)
                 if parsed is .Some(v) {
                     config.max_mismatch_pct = v
                 } else {
@@ -109,7 +109,7 @@ priv fn run_diff_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
                 }
                 config.ignore_masks.push(mask.rect)
             } else if arg == "--max-shift" {
-                let parsed = parse_cli_u32(value)
+                let parsed = parse_u32_str(value)
                 if parsed is .Some(v) {
                     config.max_shift = v
                 } else {
@@ -196,7 +196,7 @@ priv fn run_lint_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             }
             let value = args[i + 1u64]
             if arg == "--min-contrast" {
-                let parsed = parse_cli_f64(value)
+                let parsed = parse_finite_f64(value)
                 if parsed is .Some(v) {
                     config.min_contrast = v
                 } else {
@@ -290,7 +290,7 @@ priv fn run_sequence_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
             }
             let value = args[i + 1u64]
             if arg == "--flash-threshold" {
-                let parsed = parse_cli_f64(value)
+                let parsed = parse_finite_f64(value)
                 if parsed is .Some(v) {
                     config.flash_threshold = v
                 } else {
@@ -298,7 +298,7 @@ priv fn run_sequence_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
                     return 2u8
                 }
             } else {
-                let parsed = parse_cli_u32(value)
+                let parsed = parse_u32_str(value)
                 if parsed is .Some(v) {
                     config.stutter_frames = v
                 } else {
@@ -360,7 +360,7 @@ priv fn run_crop_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
             if arg == "--out" {
                 out_path = .Some(value.clone())
             } else {
-                let parsed = parse_cli_u32(value)
+                let parsed = parse_u32_str(value)
                 if parsed is .Some(v) {
                     pad = v
                 } else {
@@ -448,31 +448,6 @@ priv fn wants_help(args: [str]) -> bool {
     false
 }
 
-priv fn parse_cli_f64(text: str) -> Option<f64> {
-    try {
-        .Some(std.num.parse_f64(text)?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-}
-
-priv fn parse_cli_u32(text: str) -> Option<u32> {
-    let parsed: Option<u64> = try {
-        .Some(std.num.parse_u64(text)?)
-    } catch {
-        std.Malformed { .. } | std.Overflow { .. } => .None,
-    }
-    match parsed {
-        .None => .None,
-        .Some(v) => {
-            if v > 0xffff_ffffu64 {
-                return .None
-            }
-            .Some(v.to_u32())
-        },
-    }
-}
-
 priv fn report_error(message: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("error: $message")
 }
@@ -544,7 +519,10 @@ priv fn format_sequence_report(result: view SequenceResult) -> str {
     let i: u64 = 0u64
     while i < result.findings.len() {
         let finding = result.findings[i]
-        s.push("  [$i] ${finding.rule}: ${finding.message} (frames ${finding.frame_start} to ${finding.frame_end})\n")
+        s.push("  [$i] ${finding.rule}: ${finding.message}\n")
+        if finding.measured is .Some(measured) {
+            s.push("      measured: $measured\n")
+        }
         i += 1u64
     }
     s.push("deltas: ${result.deltas.len()}\n")
@@ -576,7 +554,7 @@ priv fn usage_text() -> str {
     s.push("  --max-shift N              Largest shift to check in pixels (default 16).\n")
     s.push("  --out-diff PATH            Write the annotated diff heatmap PNG.\n")
     s.push("  --out-side-by-side PATH    Write the expected, actual, and heatmap PNG.\n")
-    s.push("  --out-crops-dir DIR        Write a padded PNG crop for each dirty region.\n")
+    s.push("  --out-crops-dir DIR        Write a padded PNG crop for each changed region.\n")
     s.push("  --json                     Print the result as JSON.\n\n")
     s.push("Lint options:\n")
     s.push("  --min-contrast F           Smallest allowed contrast ratio (default 4.5).\n")

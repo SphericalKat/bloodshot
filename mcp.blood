@@ -247,7 +247,7 @@ priv fn handle_tools_call(move id: jsonrpc.Id, move params: Option<str>) -> json
         .None => return invalid_params_response(move id),
     }
     let maybe_args: Option<std.json.Cursor> = try {
-        cur.get_field("arguments")?
+        cur.opt_field("arguments")?
     } catch {
         std.json.Bad { .. } => return invalid_params_response(move id),
     }
@@ -259,11 +259,10 @@ priv fn handle_tools_call(move id: jsonrpc.Id, move params: Option<str>) -> json
             } catch {
                 std.json.Bad { .. } => return invalid_params_response(move id),
             }
-            match arg_kind {
-                .Null => std.json.Cursor.new(empty_args),
-                .Object => c,
-                _ => return invalid_params_response(move id),
+            if !(arg_kind is .Object) {
+                return invalid_params_response(move id)
             }
+            c
         },
         .None => std.json.Cursor.new(empty_args),
     }
@@ -358,12 +357,13 @@ priv fn parse_diff_args(args: std.json.Cursor) -> DiffRequest fails { BloodshotE
     config.max_delta_e = optional_f64_arg(args, "max_delta_e", config.max_delta_e)?
     config.max_mismatch_pct = optional_f64_arg(args, "max_mismatch_pct", config.max_mismatch_pct)?
     config.max_shift = optional_u32_arg(args, "max_shift", config.max_shift)?
-    let masks_raw: Vec<str> = match args.get_field("masks")? {
+    let masks_raw: Vec<str> = match args.opt_field("masks")? {
         .Some(c) => c.decode<Vec<str>>()?,
         .None => Vec.new<str>(),
     }
     for text in masks_raw {
-        config.ignore_masks.push(parse_rect(text)?)
+        let mask = parse_mask(text)?
+        config.ignore_masks.push(mask.rect)
     }
     let out_diff_path: Option<str> = args.opt_str("out_diff_path")?
     let out_side_by_side_path: Option<str> = args.opt_str("out_side_by_side_path")?
@@ -396,7 +396,7 @@ priv fn parse_lint_args(args: std.json.Cursor) -> LintRequest fails { BloodshotE
 }
 
 priv fn parse_sequence_args(args: std.json.Cursor) -> SequenceRequest fails { BloodshotError, std.json.Bad } {
-    let paths: Vec<str> = match args.get_field("paths")? {
+    let paths: Vec<str> = match args.opt_field("paths")? {
         .Some(c) => c.decode<Vec<str>>()?,
         .None => fail BloodshotError.InvalidArg { message: "missing required argument 'paths'" },
     }
@@ -450,11 +450,21 @@ priv fn optional_u32_arg(args: std.json.Cursor, key: str, fallback: u32) -> u32 
 }
 
 priv fn execute_diff(request: DiffRequest) -> DiffResult needs { std.sys.Fs } fails { BloodshotError } {
+    validate_diff_config(request.config)?
     let expected = load_image(request.expected_path)?
     let actual = load_image(request.actual_path)?
     let result = compare_images(expected, actual, request.config)
     write_diff_outputs(expected, actual, request, result)?
     result
+}
+
+priv fn validate_diff_config(config: view DiffConfig) fails { BloodshotError } {
+    if !std.f64.is_finite(config.max_delta_e) || config.max_delta_e < 0.0 {
+        fail BloodshotError.InvalidArg { message: "max_delta_e must be non-negative" }
+    }
+    if !std.f64.is_finite(config.max_mismatch_pct) || config.max_mismatch_pct < 0.0 || config.max_mismatch_pct > 100.0 {
+        fail BloodshotError.InvalidArg { message: "max_mismatch_pct must be between 0 and 100" }
+    }
 }
 
 priv fn write_diff_outputs(
@@ -509,6 +519,9 @@ priv fn region_in_bounds(img: view image.Image, dirty: Rect) -> bool {
 }
 
 priv fn execute_lint(request: LintRequest) -> LintResult needs { std.sys.Fs } fails { BloodshotError } {
+    if !std.f64.is_finite(request.config.min_contrast) || request.config.min_contrast <= 0.0 {
+        fail BloodshotError.InvalidArg { message: "min_contrast must be positive" }
+    }
     let img = load_image(request.image_path)?
     let result = lint_image(img, request.config)
     if request.out_annotated_path is .Some(path) {
@@ -519,6 +532,9 @@ priv fn execute_lint(request: LintRequest) -> LintResult needs { std.sys.Fs } fa
 }
 
 priv fn execute_sequence(request: SequenceRequest) -> SequenceResult needs { std.sys.Fs } fails { BloodshotError } {
+    if !std.f64.is_finite(request.config.flash_threshold) || request.config.flash_threshold <= 0.0 {
+        fail BloodshotError.InvalidArg { message: "flash_threshold must be positive" }
+    }
     let frames = load_sequence_frames(request.paths.view_of())?
     let result = analyze_sequence(frames.view_of(), request.config)?
     result
@@ -604,5 +620,5 @@ priv fn initialize_result_json(version: str) -> str {
 }
 
 priv fn tools_list_json() -> str {
-    r#"{"tools":[{"name":"bloodshot_diff","description":"Compare two images and report perceptual differences. Write a heatmap, side-by-side image, or crops on request.","inputSchema":{"type":"object","properties":{"expected_path":{"type":"string","description":"Path to the expected image."},"actual_path":{"type":"string","description":"Path to the actual image."},"max_delta_e":{"type":"number","description":"Largest allowed perceptual color difference per pixel."},"max_mismatch_pct":{"type":"number","description":"Largest allowed percentage of differing pixels."},"masks":{"type":"array","items":{"type":"string"},"description":"Rectangles to ignore, each written as x,y,w,h."},"max_shift":{"type":"integer","description":"Largest pixel shift to check when estimating movement."},"out_diff_path":{"type":"string","description":"Write the annotated diff heatmap PNG to this path."},"out_side_by_side_path":{"type":"string","description":"Write the expected, actual, and heatmap comparison PNG to this path."},"out_crops_dir":{"type":"string","description":"Write a padded PNG crop for each dirty region into this directory."}},"required":["expected_path","actual_path"]}},{"name":"bloodshot_lint","description":"Check one image for blank screens, low contrast, clipped edges, misalignment, and theme mismatches.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to the image to check."},"min_contrast":{"type":"number","description":"Smallest allowed contrast ratio for text and controls."},"expect_theme":{"type":"string","enum":["dark","light"],"description":"Expected theme of the image."},"expect_bg":{"type":"string","description":"Expected background color as #RRGGBB."},"out_annotated_path":{"type":"string","description":"Write the annotated lint overlay PNG to this path."}},"required":["image_path"]}},{"name":"bloodshot_sequence","description":"Analyze an ordered frame sequence for flicker, layout jumps, stutter, and missing change.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Frame paths in playback order. Pass one animated GIF to use its frames."},"expect_change":{"type":"boolean","description":"Report an error when the sequence shows no visible change."},"flash_threshold":{"type":"number","description":"Smallest brightness jump that counts as a flash."},"stutter_frames":{"type":"integer","description":"Number of repeated frames that counts as a stutter."}},"required":["paths"]}},{"name":"bloodshot_crop","description":"Crop a padded region from an image and save it as a PNG.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to the image to crop."},"rect":{"type":"string","description":"Region to crop, written as x,y,w,h."},"out_path":{"type":"string","description":"Path to write the cropped PNG."},"pad":{"type":"integer","description":"Pixels of padding to add around the region."}},"required":["image_path","rect","out_path"]}}]}"#
+    r#"{"tools":[{"name":"bloodshot_diff","description":"Compare two images and report visual differences. Write a heatmap, side-by-side image, or crops on request.","inputSchema":{"type":"object","properties":{"expected_path":{"type":"string","description":"Path to the expected image."},"actual_path":{"type":"string","description":"Path to the actual image."},"max_delta_e":{"type":"number","description":"Largest allowed color difference per pixel."},"max_mismatch_pct":{"type":"number","description":"Largest allowed percentage of differing pixels."},"masks":{"type":"array","items":{"type":"string"},"description":"Rectangles to ignore, written as x,y,w,h or x,y,w,h:label."},"max_shift":{"type":"integer","description":"Largest pixel shift to check when estimating movement."},"out_diff_path":{"type":"string","description":"Write the annotated diff heatmap PNG to this path."},"out_side_by_side_path":{"type":"string","description":"Write the expected, actual, and heatmap comparison PNG to this path."},"out_crops_dir":{"type":"string","description":"Write a padded PNG crop for each changed region into this directory."}},"required":["expected_path","actual_path"]}},{"name":"bloodshot_lint","description":"Check one image for blank screens, low contrast, clipped edges, misalignment, and theme mismatches.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to the image to check."},"min_contrast":{"type":"number","description":"Smallest allowed contrast ratio for text and controls."},"expect_theme":{"type":"string","enum":["dark","light"],"description":"Expected theme of the image."},"expect_bg":{"type":"string","description":"Expected background color as #RRGGBB."},"out_annotated_path":{"type":"string","description":"Write the annotated lint overlay PNG to this path."}},"required":["image_path"]}},{"name":"bloodshot_sequence","description":"Analyze an ordered frame sequence for flicker, layout jumps, stutter, and missing change.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Frame paths in playback order. Pass one animated GIF to use its frames."},"expect_change":{"type":"boolean","description":"Report an error when the sequence shows no visible change."},"flash_threshold":{"type":"number","description":"Smallest brightness jump that counts as a flash."},"stutter_frames":{"type":"integer","description":"Number of repeated frames that counts as a stutter."}},"required":["paths"]}},{"name":"bloodshot_crop","description":"Crop a padded region from an image and save it as a PNG.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string","description":"Path to the image to crop."},"rect":{"type":"string","description":"Region to crop, written as x,y,w,h."},"out_path":{"type":"string","description":"Path to write the cropped PNG."},"pad":{"type":"integer","description":"Pixels of padding to add around the region."}},"required":["image_path","rect","out_path"]}}]}"#
 }

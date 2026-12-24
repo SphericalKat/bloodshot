@@ -11,12 +11,6 @@ pub fn decode_image_bytes(bytes: [u8], label: str) -> image.Image fails { Bloods
     try { image.decode(bytes, image.Caps.default())? } catch { e => fail decode_error(label, e) }
 }
 
-/// Reads and decodes all composited RGBA8 animation frames from a GIF file.
-pub fn load_gif_frames(path: str) -> Vec<image.Image> needs { std.sys.Fs } fails { BloodshotError } {
-    let bytes = read_file_bytes(path)?
-    decode_gif_frames_bytes(bytes, path)?
-}
-
 /// Decodes all composited RGBA8 animation frames from raw GIF bytes.
 pub fn decode_gif_frames_bytes(bytes: [u8], label: str) -> Vec<image.Image> fails { BloodshotError } {
     let caps = image.Caps.default()
@@ -108,7 +102,7 @@ pub fn decode_gif_frames_bytes(bytes: [u8], label: str) -> Vec<image.Image> fail
 
 /// Loads frames for sequence analysis:
 /// - Fails with `BloodshotError.InvalidArg` if `paths` is empty.
-/// - If `paths.len() == 1` and `image.inspect` identifies `.Gif`, returns the GIF frames.
+/// - If `paths.len() == 1` and `image.inspect` identifies `.Gif`, decodes all composited GIF frames.
 /// - Otherwise loads each file in order with `load_image`.
 pub fn load_sequence_frames(paths: [str]) -> Vec<image.Image> needs { std.sys.Fs } fails { BloodshotError } {
     if paths.is_empty() {
@@ -118,7 +112,7 @@ pub fn load_sequence_frames(paths: [str]) -> Vec<image.Image> needs { std.sys.Fs
     if paths.len() == 1u64 {
         let bytes = read_file_bytes(paths[0])?
         if is_gif_bytes(bytes) {
-            return load_gif_frames(paths[0])?
+            return decode_gif_frames_bytes(bytes, paths[0])?
         }
         let img = decode_image_bytes(bytes, paths[0])?
         frames.push(move img)
@@ -169,11 +163,7 @@ pub fn parse_rect(s: str) -> Rect fails { BloodshotError } {
 pub fn parse_mask(s: str) -> Mask fails { BloodshotError } {
     let trimmed = s.trim()
     let n = trimmed.len()
-    let i: u64 = 0u64
-    while i < n {
-        if trimmed.byte(i) == ':' { break }
-        i += 1u64
-    }
+    let i = std.bytes.find_byte(trimmed, 0u64, n, ':')
     if i == n {
         let rect = parse_rect(trimmed)?
         return Mask.from_rect(rect)
@@ -320,10 +310,6 @@ priv fn image_error_message(err: image.Error) -> str {
     }
 }
 
-priv fn gif_malformed(label: str) -> BloodshotError {
-    BloodshotError.Decode { path: label.clone(), message: "malformed GIF data" }
-}
-
 priv fn is_gif_bytes(bytes: [u8]) -> bool {
     let header: Option<image.Header> = try { .Some(image.inspect(bytes, image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
     if header is .Some(h) {
@@ -386,6 +372,10 @@ priv fn skip_gif_subblocks(bytes: [u8], at: u64, label: str) -> u64 fails { Bloo
         }
         continue(pos + 1u64 + len)
     }
+}
+
+priv fn gif_malformed(label: str) -> BloodshotError {
+    BloodshotError.Decode { path: label.clone(), message: "malformed GIF data" }
 }
 
 priv fn gif_disposal_from_flags(flags: u8) -> image.GifDisposal {
@@ -514,31 +504,34 @@ priv fn composite_gif_patch(
 }
 
 priv fn parse_rect_component(text: str, name: str) -> u32 fails { BloodshotError } {
-    let value = parse_ascii_u32(text.trim())
+    let value = parse_u32_str(text.trim())
     if value is .Some(v) {
         return v
     }
     fail BloodshotError.InvalidArg { message: "rect $name must be a non-negative 32-bit integer" }
 }
 
-priv fn parse_ascii_u32(text: str) -> Option<u32> {
-    let n = text.len()
-    if n == 0u64 || n > 10u64 { return .None }
-    let acc: u64 = 0u64
-    let i: u64 = 0u64
-    while i < n {
-        let c = text.byte(i)
-        if c < '0' || c > '9' { return .None }
-        acc = acc * 10u64 + (c - '0').to_u64()
-        i += 1u64
+priv fn parse_u32_str(text: str) -> Option<u32> {
+    if text.starts_with("+") {
+        return .None
     }
-    if acc > 0xffff_ffffu64 { return .None }
-    .Some(acc.to_u32())
+    try {
+        .Some(std.num.parse_u32(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
 }
 
-priv fn linear_from_u8(r: u8, g: u8, b: u8) -> LinearRgb {
-    let lin = color.Rgb.from_srgb_u8(r, g, b)
-    LinearRgb { r: lin.r.to_f64(), g: lin.g.to_f64(), b: lin.b.to_f64() }
+priv fn parse_finite_f64(text: str) -> Option<f64> {
+    let v: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(v) {
+        return .None
+    }
+    .Some(v)
 }
 
 priv fn linear_over_white(r: u8, g: u8, b: u8, a: u8) -> LinearRgb {
@@ -547,6 +540,11 @@ priv fn linear_over_white(r: u8, g: u8, b: u8, a: u8) -> LinearRgb {
     let af = a.to_f64() / 255.0
     let keep = 1.0 - af
     LinearRgb { r: lin.r * af + keep, g: lin.g * af + keep, b: lin.b * af + keep }
+}
+
+priv fn linear_from_u8(r: u8, g: u8, b: u8) -> LinearRgb {
+    let lin = color.Rgb.from_srgb_u8(r, g, b)
+    LinearRgb { r: lin.r.to_f64(), g: lin.g.to_f64(), b: lin.b.to_f64() }
 }
 
 priv fn luminance_from_linear(c: LinearRgb) -> f64 {
@@ -565,4 +563,25 @@ priv fn oklab_from_linear(c: LinearRgb) -> Oklab {
         a: 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
         b: 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
     }
+}
+
+priv fn is_masked(masks: [Rect], x: u32, y: u32) -> bool {
+    for m in masks {
+        if m.contains(x, y) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn max_rgba_delta(r1: u8, g1: u8, b1: u8, a1: u8, r2: u8, g2: u8, b2: u8, a2: u8) -> u8 {
+    let dr = abs_u8_delta(r1, r2)
+    let dg = abs_u8_delta(g1, g2)
+    let db = abs_u8_delta(b1, b2)
+    let da = abs_u8_delta(a1, a2)
+    std.num.max<u8>(std.num.max<u8>(dr, dg), std.num.max<u8>(db, da))
+}
+
+priv fn abs_u8_delta(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
 }

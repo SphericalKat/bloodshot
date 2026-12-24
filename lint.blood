@@ -87,13 +87,6 @@ priv fn pixels_valid(img: view image.Image) -> bool {
     len / 4u64 == img.w.to_u64() * img.h.to_u64()
 }
 
-priv fn full_image_rect(img: view image.Image) -> Option<Rect> {
-    if img.w == 0u32 || img.h == 0u32 {
-        return .None
-    }
-    .Some(Rect { x: 0u32, y: 0u32, w: img.w, h: img.h })
-}
-
 priv fn wants_theme_check(config: view LintConfig) -> bool {
     config.expect_theme.is_some() || config.expect_bg.is_some()
 }
@@ -249,73 +242,6 @@ priv fn estimate_background(img: view image.Image, valid: bool) -> BgInfo {
     background_from_buckets(buckets)
 }
 
-priv fn white_background() -> BgInfo {
-    BgInfo {
-        oklab: srgb_to_oklab(255u8, 255u8, 255u8),
-        lum: 1.0,
-    }
-}
-
-priv fn add_pixel_bucket(
-    mut buckets: Map<u32, BucketStat>,
-    pixels: [u8],
-    stride_w: u64,
-    x: u32,
-    y: u32,
-) {
-    let at = (y.to_u64() * stride_w + x.to_u64()) * 4u64
-    let r = pixels[at]
-    let g = pixels[at + 1u64]
-    let b = pixels[at + 2u64]
-    let a = pixels[at + 3u64]
-    let key = bucket_key(r, g, b, a)
-    let stat = buckets.lookup(key) ?? BucketStat {}
-    let next = BucketStat {
-        count: stat.count + 1u64,
-        r_sum: stat.r_sum + r.to_u64(),
-        g_sum: stat.g_sum + g.to_u64(),
-        b_sum: stat.b_sum + b.to_u64(),
-        a_sum: stat.a_sum + a.to_u64(),
-    }
-    buckets.insert(key, next)
-}
-
-priv fn bucket_key(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    let rq = (r >> 4u8).to_u32()
-    let gq = (g >> 4u8).to_u32()
-    let bq = (b >> 4u8).to_u32()
-    let aq = (a >> 7u8).to_u32()
-    rq | (gq << 4u32) | (bq << 8u32) | (aq << 12u32)
-}
-
-priv fn background_from_buckets(buckets: Map<u32, BucketStat>) -> BgInfo {
-    let empty = BucketStat {}
-    let best_key: u32 = 0u32
-    let best_count: u64 = 0u64
-    let have_best = false
-    for key in buckets.keys_view() {
-        let stat = buckets.get(key) ?? empty
-        if !have_best || stat.count > best_count || (stat.count == best_count && key < best_key) {
-            best_key = key
-            best_count = stat.count
-            have_best = true
-        }
-    }
-    if !have_best {
-        return white_background()
-    }
-    let winner = buckets.get(best_key) ?? empty
-    let count = winner.count
-    let r = (winner.r_sum / count).to_u8()
-    let g = (winner.g_sum / count).to_u8()
-    let b = (winner.b_sum / count).to_u8()
-    let a = (winner.a_sum / count).to_u8()
-    BgInfo {
-        oklab: rgba_to_oklab(r, g, b, a),
-        lum: rgba_relative_luminance(r, g, b, a),
-    }
-}
-
 priv fn collect_theme_findings(
     img: view image.Image,
     bg: BgInfo,
@@ -365,6 +291,13 @@ priv fn collect_theme_findings(
             })
         }
     }
+}
+
+priv fn full_image_rect(img: view image.Image) -> Option<Rect> {
+    if img.w == 0u32 || img.h == 0u32 {
+        return .None
+    }
+    .Some(Rect { x: 0u32, y: 0u32, w: img.w, h: img.h })
 }
 
 priv fn collect_low_contrast_findings(
@@ -477,6 +410,73 @@ priv fn tile_low_contrast_ratio(
     .Some(wcag_contrast_ratio(bg.lum, fg_lum))
 }
 
+priv fn add_pixel_bucket(
+    mut buckets: Map<u32, BucketStat>,
+    pixels: [u8],
+    stride_w: u64,
+    x: u32,
+    y: u32,
+) {
+    let at = (y.to_u64() * stride_w + x.to_u64()) * 4u64
+    let r = pixels[at]
+    let g = pixels[at + 1u64]
+    let b = pixels[at + 2u64]
+    let a = pixels[at + 3u64]
+    let key = bucket_key(r, g, b, a)
+    let stat = buckets.get_cloned(key) ?? BucketStat {}
+    let next = BucketStat {
+        count: stat.count + 1u64,
+        r_sum: stat.r_sum + r.to_u64(),
+        g_sum: stat.g_sum + g.to_u64(),
+        b_sum: stat.b_sum + b.to_u64(),
+        a_sum: stat.a_sum + a.to_u64(),
+    }
+    buckets.insert(key, next)
+}
+
+priv fn bucket_key(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let rq = (r >> 4u8).to_u32()
+    let gq = (g >> 4u8).to_u32()
+    let bq = (b >> 4u8).to_u32()
+    let aq = (a >> 7u8).to_u32()
+    rq | (gq << 4u32) | (bq << 8u32) | (aq << 12u32)
+}
+
+priv fn background_from_buckets(buckets: Map<u32, BucketStat>) -> BgInfo {
+    let empty = BucketStat {}
+    let best_key: u32 = 0u32
+    let best_count: u64 = 0u64
+    let have_best = false
+    for key in buckets.keys_view() {
+        let stat = buckets.get_cloned(key) ?? empty
+        if !have_best || stat.count > best_count || (stat.count == best_count && key < best_key) {
+            best_key = key
+            best_count = stat.count
+            have_best = true
+        }
+    }
+    if !have_best {
+        return white_background()
+    }
+    let winner = buckets.get_cloned(best_key) ?? empty
+    let count = winner.count
+    let r = (winner.r_sum / count).to_u8()
+    let g = (winner.g_sum / count).to_u8()
+    let b = (winner.b_sum / count).to_u8()
+    let a = (winner.a_sum / count).to_u8()
+    BgInfo {
+        oklab: rgba_to_oklab(r, g, b, a),
+        lum: rgba_relative_luminance(r, g, b, a),
+    }
+}
+
+priv fn white_background() -> BgInfo {
+    BgInfo {
+        oklab: srgb_to_oklab(255u8, 255u8, 255u8),
+        lum: 1.0,
+    }
+}
+
 priv fn build_foreground_mask(img: view image.Image, bg: BgInfo) -> Vec<u8> {
     let w = img.w.to_u64()
     let h = img.h.to_u64()
@@ -522,29 +522,6 @@ priv fn collect_edge_clipping_findings(
     scan_edge(fg, w, h, Edge.Bottom, bleeds, mut findings)
     scan_edge(fg, w, h, Edge.Left, bleeds, mut findings)
     scan_edge(fg, w, h, Edge.Right, bleeds, mut findings)
-}
-
-priv fn edge_length(w: u32, h: u32, edge: Edge) -> u32 {
-    match edge {
-        .Top | .Bottom => w,
-        .Left | .Right => h,
-    }
-}
-
-priv fn edge_position_foreground(fg: [u8], w: u32, h: u32, edge: Edge, pos: u32) -> bool {
-    let w64 = w.to_u64()
-    let h64 = h.to_u64()
-    let p = pos.to_u64()
-    match edge {
-        .Top => pixel_foreground(fg, w64, p, 0u64) || pixel_foreground(fg, w64, p, 1u64),
-        .Bottom => pixel_foreground(fg, w64, p, h64 - 1u64) || pixel_foreground(fg, w64, p, h64 - 2u64),
-        .Left => pixel_foreground(fg, w64, 0u64, p) || pixel_foreground(fg, w64, 1u64, p),
-        .Right => pixel_foreground(fg, w64, w64 - 1u64, p) || pixel_foreground(fg, w64, w64 - 2u64, p),
-    }
-}
-
-priv fn pixel_foreground(fg: [u8], stride_w: u64, x: u64, y: u64) -> bool {
-    fg[y * stride_w + x] != 0u8
 }
 
 priv fn edge_has_full_bleed(fg: [u8], w: u32, h: u32, edge: Edge) -> bool {
@@ -743,6 +720,29 @@ priv fn edge_run_rect(w: u32, h: u32, edge: Edge, start: u32, len: u32) -> Rect 
     }
 }
 
+priv fn edge_length(w: u32, h: u32, edge: Edge) -> u32 {
+    match edge {
+        .Top | .Bottom => w,
+        .Left | .Right => h,
+    }
+}
+
+priv fn edge_position_foreground(fg: [u8], w: u32, h: u32, edge: Edge, pos: u32) -> bool {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let p = pos.to_u64()
+    match edge {
+        .Top => pixel_foreground(fg, w64, p, 0u64) || pixel_foreground(fg, w64, p, 1u64),
+        .Bottom => pixel_foreground(fg, w64, p, h64 - 1u64) || pixel_foreground(fg, w64, p, h64 - 2u64),
+        .Left => pixel_foreground(fg, w64, 0u64, p) || pixel_foreground(fg, w64, 1u64, p),
+        .Right => pixel_foreground(fg, w64, w64 - 1u64, p) || pixel_foreground(fg, w64, w64 - 2u64, p),
+    }
+}
+
+priv fn pixel_foreground(fg: [u8], stride_w: u64, x: u64, y: u64) -> bool {
+    fg[y * stride_w + x] != 0u8
+}
+
 priv fn collect_alignment_findings(
     img: view image.Image,
     fg: [u8],
@@ -856,7 +856,8 @@ priv fn check_alignment_pair(a: Rect, b: Rect, mut findings: Vec<LintFinding>) {
             let by2 = b.y.to_u64() * 2u64 + b.h.to_u64()
             let center_y_diff = abs_diff_u64(ay2, by2) / 2u64
             if top_diff >= 1u32 && top_diff <= 6u32 && center_y_diff >= 1u64 && center_y_diff <= 6u64 {
-                let message = "Sibling controls are misaligned by $top_diff pixels."
+                let unit = if top_diff == 1u32 { "pixel" } else { "pixels" }
+                let message = "Sibling controls are misaligned by $top_diff $unit."
                 findings.push(LintFinding {
                     rule: "alignment",
                     severity: .Warning,
@@ -879,7 +880,8 @@ priv fn check_alignment_pair(a: Rect, b: Rect, mut findings: Vec<LintFinding>) {
             let bx2 = b.x.to_u64() * 2u64 + b.w.to_u64()
             let center_x_diff = abs_diff_u64(ax2, bx2) / 2u64
             if left_diff >= 1u32 && left_diff <= 6u32 && center_x_diff >= 1u64 && center_x_diff <= 6u64 {
-                let message = "Sibling controls are misaligned by $left_diff pixels."
+                let unit = if left_diff == 1u32 { "pixel" } else { "pixels" }
+                let message = "Sibling controls are misaligned by $left_diff $unit."
                 findings.push(LintFinding {
                     rule: "alignment",
                     severity: .Warning,

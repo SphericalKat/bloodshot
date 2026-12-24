@@ -50,7 +50,7 @@ pub fn compare_images(
                 let ag = ap[at + 1u64]
                 let ab = ap[at + 2u64]
                 let aa = ap[at + 3u64]
-                let max_ch = max_channel_delta(er, eg, eb, ea, ar, ag, ab, aa)
+                let max_ch = max_rgba_delta(er, eg, eb, ea, ar, ag, ab, aa)
                 if max_ch != 0u8 && !(tolerant && max_ch <= 1u8) {
                     let de = pixel_delta_e(er, eg, eb, ea, ar, ag, ab, aa, exact)
                     accum.sum_delta_e += de
@@ -326,7 +326,7 @@ priv fn add_dirty_pixel(mut cells: Map<u64, Rect>, x: u32, y: u32) {
     let cx = x / 8u32
     let cy = y / 8u32
     let key = (cy.to_u64() << 32u32) | cx.to_u64()
-    match cells.lookup(key) {
+    match cells.get_cloned(key) {
         .Some(r) => {
             cells.insert(key, grow_rect(.Some(r), x, y))
         },
@@ -458,7 +458,7 @@ priv fn sample_error(
     let ag = ap[aat + 1u64]
     let ab = ap[aat + 2u64]
     let aa = ap[aat + 3u64]
-    let max_ch = max_channel_delta(er, eg, eb, ea, ar, ag, ab, aa)
+    let max_ch = max_rgba_delta(er, eg, eb, ea, ar, ag, ab, aa)
     if max_ch == 0u8 {
         return 0.0
     }
@@ -468,29 +468,8 @@ priv fn sample_error(
     oklab_delta_e(expected_lab, rgba_to_oklab(ar, ag, ab, aa))
 }
 
-priv fn is_masked(masks: [Rect], x: u32, y: u32) -> bool {
-    for m in masks {
-        if m.contains(x, y) {
-            return true
-        }
-    }
-    false
-}
-
 priv fn pixel_offset(w: u32, x: u32, y: u32) -> u64 {
     (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
-}
-
-priv fn max_channel_delta(er: u8, eg: u8, eb: u8, ea: u8, ar: u8, ag: u8, ab: u8, aa: u8) -> u8 {
-    let dr = abs_u8_delta(er, ar)
-    let dg = abs_u8_delta(eg, ag)
-    let db = abs_u8_delta(eb, ab)
-    let da = abs_u8_delta(ea, aa)
-    std.num.max<u8>(std.num.max<u8>(dr, dg), std.num.max<u8>(db, da))
-}
-
-priv fn abs_u8_delta(a: u8, b: u8) -> u8 {
-    if a > b { a - b } else { b - a }
 }
 
 priv fn pixel_delta_e(

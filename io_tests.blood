@@ -208,13 +208,11 @@ test "three-frame animated GIF composites frames across disposal and transparenc
     assert pixel_rgba(frames[2], 1, 3) == rgba_word(0, 0, 255, 255)
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/anim.gif", gif)?
-        let loaded = load_gif_frames("/anim.gif")?
-        assert loaded.len() == 3u64
-        assert pixel_rgba(loaded[2], 1, 2) == rgba_word(0, 0, 255, 255)
         let paths: Vec<str> = ["/anim.gif"]
         let seq = load_sequence_frames(paths)?
         assert seq.len() == 3u64
         assert pixel_rgba(seq[2], 1, 1) == 0u32
+        assert pixel_rgba(seq[2], 1, 2) == rgba_word(0, 0, 255, 255)
     }
 }
 
@@ -236,7 +234,8 @@ test "IO and decode failures map to domain errors" {
         let empty: Vec<str> = []
         assert (try load_sequence_frames(empty)) is .Err(.InvalidArg { .. })
         assert (try load_image("/missing.png")) is .Err(.Io { .. })
-        assert (try load_gif_frames("/missing.gif")) is .Err(.Io { .. })
+        let missing_gif: Vec<str> = ["/missing.gif"]
+        assert (try load_sequence_frames(missing_gif)) is .Err(.Io { .. })
     }
 }
 

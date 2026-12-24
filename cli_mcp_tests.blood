@@ -121,6 +121,16 @@ test "CLI diff reports pass and fail, writes JSON and artifacts, and honors mask
         assert run_cli(bad_number) == 2u8
         assert std.sys.Stdio.Capture.stderr_text()?.contains("needs a number")
         std.sys.Stdio.Capture.clear_stderr()
+
+        let nan_number: Vec<str> = ["diff", "/expected.png", "/actual.png", "--max-delta-e", "NaN"]
+        assert run_cli(nan_number) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs a number")
+        std.sys.Stdio.Capture.clear_stderr()
+
+        let neg_delta: Vec<str> = ["diff", "/expected.png", "/actual.png", "--max-delta-e", "-0.1"]
+        assert run_cli(neg_delta) == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("max_delta_e")
+        std.sys.Stdio.Capture.clear_stderr()
     }
 }
 
@@ -359,11 +369,20 @@ test "MCP tools/call runs diff, lint, sequence, and crop and writes artifacts" {
         let masked_result = mcp_call_tool(
             3u64,
             "bloodshot_diff",
-            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/actual.png\",\"masks\":[\"2,2,4,4\"]}",
+            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/actual.png\",\"masks\":[\"2,2,4,4:badge\"]}",
         )
         assert mcp_tool_is_error(masked_result)? == false
         let masked: DiffResult = std.json.decode<DiffResult>(mcp_tool_text(masked_result)?)?
         assert masked.passed
+
+        let null_masks_result = mcp_call_tool(
+            30u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/expected.png\",\"actual_path\":\"/expected.png\",\"masks\":null}",
+        )
+        assert mcp_tool_is_error(null_masks_result)? == false
+        let null_masks: DiffResult = std.json.decode<DiffResult>(mcp_tool_text(null_masks_result)?)?
+        assert null_masks.passed
 
         let lint_ok = mcp_call_tool(4u64, "bloodshot_lint", "{\"image_path\":\"/clean.png\"}")
         assert mcp_tool_is_error(lint_ok)? == false
@@ -433,6 +452,14 @@ test "MCP tools/call turns missing files, bad arguments, and unknown tools into 
             "{\"expected_path\":\"/missing.png\",\"actual_path\":\"/missing.png\",\"max_delta_e\":\"nope\"}",
         )
         assert mcp_tool_is_error(bad_number)? == true
+
+        let neg_number = mcp_call_tool(
+            40u64,
+            "bloodshot_diff",
+            "{\"expected_path\":\"/missing.png\",\"actual_path\":\"/missing.png\",\"max_delta_e\":-0.5}",
+        )
+        assert mcp_tool_is_error(neg_number)? == true
+        assert mcp_tool_text(neg_number)?.contains("max_delta_e")
 
         let bad_rect = mcp_call_tool(
             5u64,
