@@ -251,8 +251,9 @@ test "CLI sequence detects flicker and passes smooth motion, and crop clamps to 
 
 test "MCP initialize negotiates versions, ignores notifications, and lists tools" {
     provide { std.sys.MemFs } {
+        let s25 = McpSession.new()
         let init_25 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
-        let resp_25 = handle_mcp_line(init_25) ?? ""
+        let resp_25 = handle_mcp_line(mut s25, init_25) ?? ""
         assert resp_25.contains("\"id\":1")
         let raw_25 = mcp_result_raw(resp_25)
         let cur_25 = std.json.Cursor.new(raw_25)
@@ -264,35 +265,47 @@ test "MCP initialize negotiates versions, ignores notifications, and lists tools
         let tools = caps.field("tools")?
         assert tools.opt_str("unused")? is .None
 
+        let s24 = McpSession.new()
         let init_24 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
-        let raw_24 = mcp_result_raw(handle_mcp_line(init_24) ?? "")
+        let raw_24 = mcp_result_raw(handle_mcp_line(mut s24, init_24) ?? "")
         let cur_24 = std.json.Cursor.new(raw_24)
         assert cur_24.opt_str("protocolVersion")? == .Some("2024-11-05")
 
+        let s18 = McpSession.new()
         let init_18 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"
-        let raw_18 = mcp_result_raw(handle_mcp_line(init_18) ?? "")
+        let raw_18 = mcp_result_raw(handle_mcp_line(mut s18, init_18) ?? "")
         let cur_18 = std.json.Cursor.new(raw_18)
         assert cur_18.opt_str("protocolVersion")? == .Some("2025-06-18")
 
+        let sold = McpSession.new()
         let init_old = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}"
-        let raw_old = mcp_result_raw(handle_mcp_line(init_old) ?? "")
+        let raw_old = mcp_result_raw(handle_mcp_line(mut sold, init_old) ?? "")
         let cur_old = std.json.Cursor.new(raw_old)
         assert cur_old.opt_str("protocolVersion")? == .Some("2025-11-25")
 
+        let sdef = McpSession.new()
         let init_default = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\"}"
-        let raw_default = mcp_result_raw(handle_mcp_line(init_default) ?? "")
+        let raw_default = mcp_result_raw(handle_mcp_line(mut sdef, init_default) ?? "")
         let cur_default = std.json.Cursor.new(raw_default)
         assert cur_default.opt_str("protocolVersion")? == .Some("2025-11-25")
 
+        let fresh = McpSession.new()
+        let pre_list = "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\"}"
+        assert mcp_error_code(handle_mcp_line(mut fresh, pre_list) ?? "") == -32002
+        let pre_call = "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":{}}}"
+        assert mcp_error_code(handle_mcp_line(mut fresh, pre_call) ?? "") == -32002
+        let dup_init = "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"initialize\"}"
+        assert mcp_error_code(handle_mcp_line(mut sdef, dup_init) ?? "") == -32600
+
         let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
-        assert handle_mcp_line(note) is .None
-        assert handle_mcp_line("   \r") is .None
+        assert handle_mcp_line(mut sdef, note) is .None
+        assert handle_mcp_line(mut sdef, "   \r") is .None
 
         let ping = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}"
-        assert mcp_result_raw(handle_mcp_line(ping) ?? "") == "{}"
+        assert mcp_result_raw(handle_mcp_line(mut sdef, ping) ?? "") == "{}"
 
         let list_line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}"
-        let list_raw = mcp_result_raw(handle_mcp_line(list_line) ?? "")
+        let list_raw = mcp_result_raw(handle_mcp_line(mut sdef, list_line) ?? "")
         assert list_raw.contains("bloodshot_diff")
         assert list_raw.contains("bloodshot_lint")
         assert list_raw.contains("bloodshot_sequence")
@@ -303,26 +316,26 @@ test "MCP initialize negotiates versions, ignores notifications, and lists tools
         assert first_tool.opt_str("name")? == .Some("bloodshot_diff")
 
         let unknown = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"bogus\"}"
-        assert mcp_error_code(handle_mcp_line(unknown) ?? "") == -32601
-        assert mcp_error_code(handle_mcp_line("{not json") ?? "") == -32700
+        assert mcp_error_code(handle_mcp_line(mut sdef, unknown) ?? "") == -32601
+        assert mcp_error_code(handle_mcp_line(mut sdef, "{not json") ?? "") == -32700
 
         let missing_params = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\"}"
-        assert mcp_error_code(handle_mcp_line(missing_params) ?? "") == -32602
+        assert mcp_error_code(handle_mcp_line(mut sdef, missing_params) ?? "") == -32602
         let missing_name = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{}}"
-        assert mcp_error_code(handle_mcp_line(missing_name) ?? "") == -32602
+        assert mcp_error_code(handle_mcp_line(mut sdef, missing_name) ?? "") == -32602
         let array_args = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":[]}}"
-        assert mcp_error_code(handle_mcp_line(array_args) ?? "") == -32602
+        assert mcp_error_code(handle_mcp_line(mut sdef, array_args) ?? "") == -32602
         let scalar_args = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":\"bad\"}}"
-        assert mcp_error_code(handle_mcp_line(scalar_args) ?? "") == -32602
-        assert mcp_error_code(handle_mcp_line("[]") ?? "") == -32600
+        assert mcp_error_code(handle_mcp_line(mut sdef, scalar_args) ?? "") == -32602
+        assert mcp_error_code(handle_mcp_line(mut sdef, "[]") ?? "") == -32600
 
         let batch = "[{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
-        let batch_resp = handle_mcp_line(batch) ?? ""
+        let batch_resp = handle_mcp_line(mut sdef, batch) ?? ""
         assert batch_resp.starts_with("[")
         assert batch_resp.contains("\"id\":11")
         assert !batch_resp.contains("notifications/initialized")
         let note_batch = "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]"
-        assert handle_mcp_line(note_batch) is .None
+        assert handle_mcp_line(mut sdef, note_batch) is .None
     }
 }
 
@@ -469,13 +482,14 @@ test "MCP tools/call turns missing files, bad arguments, and unknown tools into 
         assert mcp_tool_is_error(bad_rect)? == true
         assert mcp_tool_text(bad_rect)?.contains("rect must be")
 
+        let session = mcp_initialized_session()
         let missing_args = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\"}}"
-        let result_raw = mcp_result_raw(handle_mcp_line(missing_args) ?? "")
+        let result_raw = mcp_result_raw(handle_mcp_line(mut session, missing_args) ?? "")
         assert mcp_tool_is_error(result_raw)? == true
         assert mcp_tool_text(result_raw)?.contains("missing required argument")
 
         let null_args = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bloodshot_lint\",\"arguments\":null}}"
-        let null_raw = mcp_result_raw(handle_mcp_line(null_args) ?? "")
+        let null_raw = mcp_result_raw(handle_mcp_line(mut session, null_args) ?? "")
         assert mcp_tool_is_error(null_raw)? == true
         assert mcp_tool_text(null_raw)?.contains("missing required argument")
     }
@@ -532,9 +546,20 @@ priv fn mcp_tools_call_line(id: u64, tool: str, args_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args_json}}"
 }
 
+priv fn mcp_initialized_session() -> McpSession needs { std.sys.Fs } {
+    let session = McpSession.new()
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"
+    match handle_mcp_line(mut session, init) {
+        .Some(_) => (),
+        .None => (),
+    }
+    session
+}
+
 priv fn mcp_call_tool(id: u64, tool: str, args_json: str) -> str needs { std.sys.Fs } {
+    let session = mcp_initialized_session()
     let line = mcp_tools_call_line(id, tool, args_json)
-    let response = handle_mcp_line(line) ?? ""
+    let response = handle_mcp_line(mut session, line) ?? ""
     mcp_result_raw(response)
 }
 

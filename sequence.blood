@@ -152,7 +152,7 @@ priv fn detect_no_op(
         total_pixels,
     )
     let overall_pct = percent_of(overall.changed_pixels, total_pixels)
-    if max_consecutive < 0.05 || overall_pct < 0.05 {
+    if max_consecutive < 0.05 && overall_pct < 0.05 {
         return .Some(SequenceFinding {
             rule: "no-op",
             message: "Frames 0 to $last show no visible change.",

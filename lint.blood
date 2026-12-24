@@ -732,10 +732,10 @@ priv fn edge_position_foreground(fg: [u8], w: u32, h: u32, edge: Edge, pos: u32)
     let h64 = h.to_u64()
     let p = pos.to_u64()
     match edge {
-        .Top => pixel_foreground(fg, w64, p, 0u64) || pixel_foreground(fg, w64, p, 1u64),
-        .Bottom => pixel_foreground(fg, w64, p, h64 - 1u64) || pixel_foreground(fg, w64, p, h64 - 2u64),
-        .Left => pixel_foreground(fg, w64, 0u64, p) || pixel_foreground(fg, w64, 1u64, p),
-        .Right => pixel_foreground(fg, w64, w64 - 1u64, p) || pixel_foreground(fg, w64, w64 - 2u64, p),
+        .Top => pixel_foreground(fg, w64, p, 0u64),
+        .Bottom => pixel_foreground(fg, w64, p, h64 - 1u64),
+        .Left => pixel_foreground(fg, w64, 0u64, p),
+        .Right => pixel_foreground(fg, w64, w64 - 1u64, p),
     }
 }
 
@@ -846,14 +846,21 @@ priv fn check_alignment_pair(a: Rect, b: Rect, mut findings: Vec<LintFinding>) {
     let b_bottom = b.y + b.h
     let separated_h = a_right <= b.x || b_right <= a.x
     let separated_v = a_bottom <= b.y || b_bottom <= a.y
+    let ay2 = a.y.to_u64() * 2u64 + a.h.to_u64()
+    let by2 = b.y.to_u64() * 2u64 + b.h.to_u64()
+    let ax2 = a.x.to_u64() * 2u64 + a.w.to_u64()
+    let bx2 = b.x.to_u64() * 2u64 + b.w.to_u64()
     if separated_h {
         let height_diff = abs_diff_u32(a.h, b.h)
         let min_h = std.num.min<u32>(a.h, b.h)
         let overlap = overlap_len(a.y, a_bottom, b.y, b_bottom)
-        if height_diff <= 6u32 && overlap.to_u64() * 2u64 > min_h.to_u64() {
+        let top_aligned = a.y == b.y
+        let bottom_aligned = a_bottom == b_bottom
+        let center_aligned = abs_diff_u64(ay2, by2) <= 1u64
+        if !(top_aligned || bottom_aligned || center_aligned)
+            && height_diff <= 6u32
+            && overlap.to_u64() * 2u64 > min_h.to_u64() {
             let top_diff = abs_diff_u32(a.y, b.y)
-            let ay2 = a.y.to_u64() * 2u64 + a.h.to_u64()
-            let by2 = b.y.to_u64() * 2u64 + b.h.to_u64()
             let center_y_diff = abs_diff_u64(ay2, by2) / 2u64
             if top_diff >= 1u32 && top_diff <= 6u32 && center_y_diff >= 1u64 && center_y_diff <= 6u64 {
                 let unit = if top_diff == 1u32 { "pixel" } else { "pixels" }
@@ -874,10 +881,13 @@ priv fn check_alignment_pair(a: Rect, b: Rect, mut findings: Vec<LintFinding>) {
         let width_diff = abs_diff_u32(a.w, b.w)
         let min_w = std.num.min<u32>(a.w, b.w)
         let overlap = overlap_len(a.x, a_right, b.x, b_right)
-        if width_diff <= 6u32 && overlap.to_u64() * 2u64 > min_w.to_u64() {
+        let left_aligned = a.x == b.x
+        let right_aligned = a_right == b_right
+        let center_aligned = abs_diff_u64(ax2, bx2) <= 1u64
+        if !(left_aligned || right_aligned || center_aligned)
+            && width_diff <= 6u32
+            && overlap.to_u64() * 2u64 > min_w.to_u64() {
             let left_diff = abs_diff_u32(a.x, b.x)
-            let ax2 = a.x.to_u64() * 2u64 + a.w.to_u64()
-            let bx2 = b.x.to_u64() * 2u64 + b.w.to_u64()
             let center_x_diff = abs_diff_u64(ax2, bx2) / 2u64
             if left_diff >= 1u32 && left_diff <= 6u32 && center_x_diff >= 1u64 && center_x_diff <= 6u64 {
                 let unit = if left_diff == 1u32 { "pixel" } else { "pixels" }

@@ -395,31 +395,30 @@ priv fn estimate_shift(
     while dy <= limit {
         let dx: i32 = -limit
         while dx <= limit {
-            let sum: f64 = 0.0
-            let valid: u64 = 0u64
-            for s in samples {
-                let tx = s.x.to_i64() + dx.to_i64()
-                let ty = s.y.to_i64() + dy.to_i64()
-                if tx < 0i64 || ty < 0i64 || tx >= w.to_i64() || ty >= h.to_i64() {
-                    sum += 1.0
-                    valid += 1u64
-                } else {
-                    let ax = tx.to_u32()
-                    let ay = ty.to_u32()
-                    if !is_masked(masks, ax, ay) {
-                        sum += sample_error(ep, ap, w, s.x, s.y, s.lab, ax, ay, config.max_delta_e)
-                        valid += 1u64
+            if shift_covers_dirty(dirty, dx, dy, w, h) {
+                let sum: f64 = 0.0
+                let valid: u64 = 0u64
+                for s in samples {
+                    let tx = s.x.to_i64() + dx.to_i64()
+                    let ty = s.y.to_i64() + dy.to_i64()
+                    if tx >= 0i64 && ty >= 0i64 && tx < w.to_i64() && ty < h.to_i64() {
+                        let ax = tx.to_u32()
+                        let ay = ty.to_u32()
+                        if !is_masked(masks, ax, ay) {
+                            sum += sample_error(ep, ap, w, s.x, s.y, s.lab, ax, ay, config.max_delta_e)
+                            valid += 1u64
+                        }
                     }
                 }
-            }
-            if valid > 0u64 && valid * 2u64 >= samples.len() {
-                let mean = sum / valid.to_f64()
-                let dist = abs_i32(dx) + abs_i32(dy)
-                let best_dist = abs_i32(best_dx) + abs_i32(best_dy)
-                if mean < best_err - 1e-9 || (std.f64.abs(mean - best_err) <= 1e-9 && dist < best_dist) {
-                    best_err = mean
-                    best_dx = dx
-                    best_dy = dy
+                if valid > 0u64 && valid * 2u64 >= samples.len() {
+                    let mean = sum / valid.to_f64()
+                    let dist = abs_i32(dx) + abs_i32(dy)
+                    let best_dist = abs_i32(best_dx) + abs_i32(best_dy)
+                    if mean < best_err - 1e-9 || (std.f64.abs(mean - best_err) <= 1e-9 && dist < best_dist) {
+                        best_err = mean
+                        best_dx = dx
+                        best_dy = dy
+                    }
                 }
             }
             dx += 1i32
@@ -431,6 +430,27 @@ priv fn estimate_shift(
         return .Some(ShiftEstimate { dx: best_dx, dy: best_dy, confidence })
     }
     .None
+}
+
+// Keep the dirty box inside the compared overlap in both directions so an
+// edge change cannot match an empty border by shifting mismatches out of view.
+priv fn shift_covers_dirty(dirty: Rect, dx: i32, dy: i32, w: u32, h: u32) -> bool {
+    let x0 = dirty.x.to_i64()
+    let y0 = dirty.y.to_i64()
+    let x1 = dirty.x.to_i64() + dirty.w.to_i64()
+    let y1 = dirty.y.to_i64() + dirty.h.to_i64()
+    let dx64 = dx.to_i64()
+    let dy64 = dy.to_i64()
+    let w64 = w.to_i64()
+    let h64 = h.to_i64()
+    x0 + dx64 >= 0i64
+        && y0 + dy64 >= 0i64
+        && x1 + dx64 <= w64
+        && y1 + dy64 <= h64
+        && x0 - dx64 >= 0i64
+        && y0 - dy64 >= 0i64
+        && x1 - dx64 <= w64
+        && y1 - dy64 <= h64
 }
 
 priv fn abs_i32(v: i32) -> i32 {

@@ -1,6 +1,22 @@
 namespace bloodshot
 
-/// Processes one newline-trimmed JSON-RPC 2.0 payload line for the MCP server using `pkg/jsonrpc`.
+@derive(Copy)
+priv enum McpPhase {
+    Uninitialized,
+    Initialized,
+}
+
+/// Lifecycle state for one MCP session.
+@derive(Copy)
+pub struct McpSession {
+    phase: McpPhase,
+}
+
+pub fn McpSession.new() -> McpSession {
+    McpSession { phase: .Uninitialized }
+}
+
+/// Processes one newline-trimmed JSON-RPC 2.0 payload line for `session` using `pkg/jsonrpc`.
 /// Returns `.Some(json_line)` (without trailing newline) when a response must be emitted, or `.None`
 /// for notifications (`notifications/initialized`, etc.) or whitespace-only lines.
 /// Supports `initialize` (negotiating `"2025-11-25"`, `"2025-06-18"`, `"2024-11-05"`),
@@ -9,7 +25,7 @@ namespace bloodshot
 /// - `bloodshot_lint`
 /// - `bloodshot_sequence`
 /// - `bloodshot_crop`
-pub fn handle_mcp_line(line: str) -> Option<str> needs { std.sys.Fs } {
+pub fn handle_mcp_line(mut session: McpSession, line: str) -> Option<str> needs { std.sys.Fs } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None
@@ -27,14 +43,14 @@ pub fn handle_mcp_line(line: str) -> Option<str> needs { std.sys.Fs } {
         },
     }
     match incoming {
-        .Single { item } => match handle_incoming_item(move item) {
+        .Single { item } => match handle_incoming_item(mut session, move item) {
             .Some(resp) => .Some(encode_response_string(resp)),
             .None => .None,
         },
         .Batch { items } => {
             let responses: Vec<jsonrpc.Response> = []
             for item in move items {
-                if handle_incoming_item(move item) is .Some(resp) {
+                if handle_incoming_item(mut session, move item) is .Some(resp) {
                     responses.push(move resp)
                 }
             }
@@ -52,17 +68,18 @@ pub fn run_mcp_stdio() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErr
     let buffer = std.bytes.Bytes.new()
     let scan_at: u64 = 0u64
     let discarding = false
+    let session = McpSession.new()
     while true {
         let got = std.sys.Stdio.read_in(mut buffer)?
         if got == 0u64 {
             break
         }
-        process_buffered_lines(mut buffer, mut scan_at, mut discarding)?
+        process_buffered_lines(mut buffer, mut scan_at, mut discarding, mut session)?
     }
     if discarding {
         emit_payload_too_large()?
     } else if !buffer.is_empty() {
-        emit_line_from_bytes(buffer, 0u64, buffer.len())?
+        emit_line_from_bytes(buffer, 0u64, buffer.len(), mut session)?
     }
 }
 
@@ -108,6 +125,7 @@ priv fn process_buffered_lines(
     mut buffer: std.bytes.Bytes,
     mut scan_at: u64,
     mut discarding: bool,
+    mut session: McpSession,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let len = buffer.len()
     let start: u64 = 0u64
@@ -121,7 +139,7 @@ priv fn process_buffered_lines(
             emit_payload_too_large()?
             discarding = false
         } else {
-            emit_line_from_bytes(buffer, start, nl)?
+            emit_line_from_bytes(buffer, start, nl, mut session)?
         }
         start = nl + 1u64
         pos = start
@@ -145,6 +163,7 @@ priv fn emit_line_from_bytes(
     buffer: std.bytes.Bytes,
     from: u64,
     to: u64,
+    mut session: McpSession,
 ) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let end: u64 = if to > from && buffer.byte(to - 1u64) == '\r' { to - 1u64 } else { to }
     if end - from > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES {
@@ -157,7 +176,7 @@ priv fn emit_line_from_bytes(
         std.Malformed { .. } => .None
     }
     let response: Option<str> = match decoded {
-        .Some(text) => handle_mcp_line(text),
+        .Some(text) => handle_mcp_line(mut session, text),
         .None => .Some(parse_error_response()),
     }
     if response is .Some(resp) {
@@ -174,16 +193,26 @@ priv fn emit_payload_too_large() needs { std.sys.Stdio } fails { std.sys.IoError
     std.sys.Stdio.write_out("$encoded\n")?
 }
 
-priv fn handle_incoming_item(move item: jsonrpc.IncomingItem) -> Option<jsonrpc.Response> needs { std.sys.Fs } {
+priv fn handle_incoming_item(
+    mut session: McpSession,
+    move item: jsonrpc.IncomingItem,
+) -> Option<jsonrpc.Response> needs { std.sys.Fs } {
     match item {
-        .Request { request } => .Some(handle_request(move request)),
+        .Request { request } => .Some(handle_request(mut session, move request)),
         .Notification { .. } => .None,
         .Invalid { id, error } => .Some(jsonrpc.Response.err(id, error)),
     }
 }
 
-priv fn handle_request(move req: jsonrpc.Request) -> jsonrpc.Response needs { std.sys.Fs } {
+priv fn handle_request(mut session: McpSession, move req: jsonrpc.Request) -> jsonrpc.Response needs { std.sys.Fs } {
     if req.method == "initialize" {
+        if session.phase is .Initialized {
+            return jsonrpc.Response.err(
+                move req.id,
+                jsonrpc.RpcError.new(jsonrpc.ERR_INVALID_REQUEST, "server already initialized"),
+            )
+        }
+        session.phase = .Initialized
         let version = negotiate_protocol_version(req.params)
         return ok_response(move req.id, initialize_result_json(version))
     }
@@ -191,9 +220,15 @@ priv fn handle_request(move req: jsonrpc.Request) -> jsonrpc.Response needs { st
         return ok_response(move req.id, "{}")
     }
     if req.method == "tools/list" {
+        if session.phase is .Uninitialized {
+            return not_initialized_response(move req.id)
+        }
         return ok_response(move req.id, tools_list_json())
     }
     if req.method == "tools/call" {
+        if session.phase is .Uninitialized {
+            return not_initialized_response(move req.id)
+        }
         return handle_tools_call(move req.id, move req.params)
     }
     jsonrpc.Response.err(move req.id, jsonrpc.RpcError.method_not_found_name(req.method))
@@ -549,6 +584,10 @@ priv fn execute_crop(move request: CropRequest) -> str needs { std.sys.Fs } fail
 
 priv fn invalid_params_response(move id: jsonrpc.Id) -> jsonrpc.Response {
     jsonrpc.Response.err(move id, jsonrpc.RpcError.invalid_params("missing or invalid tool call params"))
+}
+
+priv fn not_initialized_response(move id: jsonrpc.Id) -> jsonrpc.Response {
+    jsonrpc.Response.err(move id, jsonrpc.RpcError.new(-32002i32, "server not initialized"))
 }
 
 priv fn ok_response(move id: jsonrpc.Id, raw_result: str) -> jsonrpc.Response {

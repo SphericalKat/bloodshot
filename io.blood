@@ -33,7 +33,6 @@ pub fn decode_gif_frames_bytes(bytes: [u8], label: str) -> Vec<image.Image> fail
     let at: u64 = 13u64 + header.gct_len
     let control = GifControl { flags: 0u8, transparent: -1i32 }
     let disposal = image.GifDisposal.Unspecified
-    let active_disposal = image.GifDisposal.Keep
     let pending = GifPending.Keep
     let frame_index: u64 = 0u64
     let frames: Vec<image.Image> = []
@@ -73,15 +72,12 @@ pub fn decode_gif_frames_bytes(bytes: [u8], label: str) -> Vec<image.Image> fail
             .Restore { rect, pixels } => restore_canvas_rect(mut canvas, header.w, rect, pixels),
         }
         pending = GifPending.Keep
-        if disposal != image.GifDisposal.Unspecified {
-            active_disposal = disposal
-        }
         let x0 = std.num.min<u32>(block.left, header.w)
         let y0 = std.num.min<u32>(block.top, header.h)
         let rw = std.num.min<u32>(block.w, header.w - x0)
         let rh = std.num.min<u32>(block.h, header.h - y0)
         let rect = Rect { x: x0, y: y0, w: rw, h: rh }
-        match active_disposal {
+        match disposal {
             .Previous => pending = GifPending.Restore { rect, pixels: copy_canvas_rect(canvas, header.w, rect) },
             .Background => pending = GifPending.Clear { rect },
             .Keep | .Unspecified => (),
