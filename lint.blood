@@ -1,0 +1,920 @@
+namespace bloodshot
+
+/// Runs reference-free visual verification checks on `img`:
+/// - `"blank-screen"`: flags zero-pixel, all-transparent, solid, or near-zero-variance images.
+///   When `"blank-screen"` triggers, the image checks for `"low-contrast"`, `"edge-clipping"`,
+///   and `"alignment"` are skipped, but `"theme-palette"` still runs when requested.
+/// - `"low-contrast"`: flags content tiles whose foreground-to-background WCAG contrast is below
+///   `config.min_contrast`.
+/// - `"edge-clipping"`: flags localized foreground clusters that touch the image border.
+/// - `"alignment"`: flags sibling controls on a shared row or column that are off by 1 to 6 pixels.
+/// - `"theme-palette"`: optional check when `config.expect_theme` or `config.expect_bg` is set.
+/// Returns `LintResult` with `passed: findings.is_empty()`.
+pub fn lint_image(img: view image.Image, config: view LintConfig) -> LintResult {
+    let findings: Vec<LintFinding> = []
+    let valid = pixels_valid(img)
+    let blank = blank_screen_finding(img, valid)
+    if blank is .Some(finding) {
+        findings.push(move finding)
+        if wants_theme_check(config) {
+            let bg = estimate_background(img, valid)
+            collect_theme_findings(img, bg, config, mut findings)
+        }
+        return finish_result(img, move findings)
+    }
+    let bg = estimate_background(img, valid)
+    collect_low_contrast_findings(img, config, mut findings)
+    let fg = build_foreground_mask(img, bg)
+    collect_edge_clipping_findings(img, fg, mut findings)
+    collect_alignment_findings(img, fg, mut findings)
+    if wants_theme_check(config) {
+        collect_theme_findings(img, bg, config, mut findings)
+    }
+    finish_result(img, move findings)
+}
+
+@derive(Copy)
+priv struct BgInfo {
+    oklab: Oklab,
+    lum: f64,
+}
+
+@derive(Copy)
+priv struct BucketStat {
+    count: u64 = 0u64,
+    r_sum: u64 = 0u64,
+    g_sum: u64 = 0u64,
+    b_sum: u64 = 0u64,
+    a_sum: u64 = 0u64,
+}
+
+@derive(Copy)
+priv struct VarianceStats {
+    lum_std: f64,
+    max_delta_e: f64,
+}
+
+@derive(Copy)
+priv struct LowTile {
+    rect: Rect,
+    ratio: f64,
+}
+
+@derive(Copy)
+priv enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+@derive(Copy)
+priv struct EdgeBleeds {
+    top: bool,
+    bottom: bool,
+    left: bool,
+    right: bool,
+}
+
+priv fn pixels_valid(img: view image.Image) -> bool {
+    if img.w == 0u32 || img.h == 0u32 {
+        return false
+    }
+    let len = img.pixels.len()
+    if len % 4u64 != 0u64 {
+        return false
+    }
+    len / 4u64 == img.w.to_u64() * img.h.to_u64()
+}
+
+priv fn full_image_rect(img: view image.Image) -> Option<Rect> {
+    if img.w == 0u32 || img.h == 0u32 {
+        return .None
+    }
+    .Some(Rect { x: 0u32, y: 0u32, w: img.w, h: img.h })
+}
+
+priv fn wants_theme_check(config: view LintConfig) -> bool {
+    config.expect_theme.is_some() || config.expect_bg.is_some()
+}
+
+priv fn finish_result(img: view image.Image, move findings: Vec<LintFinding>) -> LintResult {
+    let passed = findings.is_empty()
+    LintResult { passed, width: img.w, height: img.h, findings }
+}
+
+priv fn blank_screen_finding(img: view image.Image, valid: bool) -> Option<LintFinding> {
+    if img.w == 0u32 || img.h == 0u32 {
+        return .Some(LintFinding {
+            rule: "blank-screen",
+            severity: .Error,
+            message: "The image has no pixels.",
+            rect: .None,
+            measured: .None,
+            threshold: .None,
+        })
+    }
+    if !valid {
+        return .Some(LintFinding {
+            rule: "blank-screen",
+            severity: .Error,
+            message: "The image pixel buffer does not match its dimensions.",
+            rect: full_image_rect(img),
+            measured: .None,
+            threshold: .None,
+        })
+    }
+    if all_pixels_transparent(img) {
+        return .Some(LintFinding {
+            rule: "blank-screen",
+            severity: .Error,
+            message: "The image is fully transparent.",
+            rect: full_image_rect(img),
+            measured: .None,
+            threshold: .None,
+        })
+    }
+    let stats = variance_stats(img)
+    if stats.lum_std < 0.004 && stats.max_delta_e < 0.015 {
+        return .Some(LintFinding {
+            rule: "blank-screen",
+            severity: .Error,
+            message: "The screen has almost no visual variation.",
+            rect: full_image_rect(img),
+            measured: .Some(stats.lum_std),
+            threshold: .Some(0.004),
+        })
+    }
+    .None
+}
+
+priv fn all_pixels_transparent(img: view image.Image) -> bool {
+    let pixels = img.pixels.view_of()
+    let count = pixels.len() / 4u64
+    let i: u64 = 0u64
+    while i < count {
+        if pixels[i * 4u64 + 3u64] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn variance_stats(img: view image.Image) -> VarianceStats {
+    let pixels = img.pixels.view_of()
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let total = (w * h).to_f64()
+    let sum_lum: f64 = 0.0
+    let sum_l: f64 = 0.0
+    let sum_a: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let at = (y * w + x) * 4u64
+            let r = pixels[at]
+            let g = pixels[at + 1u64]
+            let b = pixels[at + 2u64]
+            let a = pixels[at + 3u64]
+            sum_lum += rgba_relative_luminance(r, g, b, a)
+            let lab = rgba_to_oklab(r, g, b, a)
+            sum_l += lab.l
+            sum_a += lab.a
+            sum_b += lab.b
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mean_lum = sum_lum / total
+    let mean = Oklab { l: sum_l / total, a: sum_a / total, b: sum_b / total }
+    let sum_sq: f64 = 0.0
+    let max_de: f64 = 0.0
+    let y2: u64 = 0u64
+    while y2 < h {
+        let x2: u64 = 0u64
+        while x2 < w {
+            let at = (y2 * w + x2) * 4u64
+            let r = pixels[at]
+            let g = pixels[at + 1u64]
+            let b = pixels[at + 2u64]
+            let a = pixels[at + 3u64]
+            let lum_diff = rgba_relative_luminance(r, g, b, a) - mean_lum
+            sum_sq += lum_diff * lum_diff
+            let de = oklab_delta_e(rgba_to_oklab(r, g, b, a), mean)
+            if de > max_de {
+                max_de = de
+            }
+            x2 += 1u64
+        }
+        y2 += 1u64
+    }
+    VarianceStats { lum_std: std.f64.sqrt(sum_sq / total), max_delta_e: max_de }
+}
+
+priv fn estimate_background(img: view image.Image, valid: bool) -> BgInfo {
+    if !valid {
+        return white_background()
+    }
+    let w = img.w
+    let h = img.h
+    let pixels = img.pixels.view_of()
+    let stride_w = w.to_u64()
+    let buckets: Map<u32, BucketStat> = Map.new<u32, BucketStat>()
+    let step_x = std.num.max<u32>(1u32, w / 64u32)
+    let step_y = std.num.max<u32>(1u32, h / 64u32)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            add_pixel_bucket(mut buckets, pixels, stride_w, x, y)
+            x += step_x
+        }
+        y += step_y
+    }
+    let xb: u32 = 0u32
+    while xb < w {
+        add_pixel_bucket(mut buckets, pixels, stride_w, xb, 0u32)
+        add_pixel_bucket(mut buckets, pixels, stride_w, xb, h - 1u32)
+        xb += 1u32
+    }
+    let yb: u32 = 0u32
+    while yb < h {
+        add_pixel_bucket(mut buckets, pixels, stride_w, 0u32, yb)
+        add_pixel_bucket(mut buckets, pixels, stride_w, w - 1u32, yb)
+        yb += 1u32
+    }
+    background_from_buckets(buckets)
+}
+
+priv fn white_background() -> BgInfo {
+    BgInfo {
+        oklab: srgb_to_oklab(255u8, 255u8, 255u8),
+        lum: 1.0,
+    }
+}
+
+priv fn add_pixel_bucket(
+    mut buckets: Map<u32, BucketStat>,
+    pixels: [u8],
+    stride_w: u64,
+    x: u32,
+    y: u32,
+) {
+    let at = (y.to_u64() * stride_w + x.to_u64()) * 4u64
+    let r = pixels[at]
+    let g = pixels[at + 1u64]
+    let b = pixels[at + 2u64]
+    let a = pixels[at + 3u64]
+    let key = bucket_key(r, g, b, a)
+    let stat = buckets.lookup(key) ?? BucketStat {}
+    let next = BucketStat {
+        count: stat.count + 1u64,
+        r_sum: stat.r_sum + r.to_u64(),
+        g_sum: stat.g_sum + g.to_u64(),
+        b_sum: stat.b_sum + b.to_u64(),
+        a_sum: stat.a_sum + a.to_u64(),
+    }
+    buckets.insert(key, next)
+}
+
+priv fn bucket_key(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let rq = (r >> 4u8).to_u32()
+    let gq = (g >> 4u8).to_u32()
+    let bq = (b >> 4u8).to_u32()
+    let aq = (a >> 7u8).to_u32()
+    rq | (gq << 4u32) | (bq << 8u32) | (aq << 12u32)
+}
+
+priv fn background_from_buckets(buckets: Map<u32, BucketStat>) -> BgInfo {
+    let empty = BucketStat {}
+    let best_key: u32 = 0u32
+    let best_count: u64 = 0u64
+    let have_best = false
+    for key in buckets.keys_view() {
+        let stat = buckets.get(key) ?? empty
+        if !have_best || stat.count > best_count || (stat.count == best_count && key < best_key) {
+            best_key = key
+            best_count = stat.count
+            have_best = true
+        }
+    }
+    if !have_best {
+        return white_background()
+    }
+    let winner = buckets.get(best_key) ?? empty
+    let count = winner.count
+    let r = (winner.r_sum / count).to_u8()
+    let g = (winner.g_sum / count).to_u8()
+    let b = (winner.b_sum / count).to_u8()
+    let a = (winner.a_sum / count).to_u8()
+    BgInfo {
+        oklab: rgba_to_oklab(r, g, b, a),
+        lum: rgba_relative_luminance(r, g, b, a),
+    }
+}
+
+priv fn collect_theme_findings(
+    img: view image.Image,
+    bg: BgInfo,
+    config: view LintConfig,
+    mut findings: Vec<LintFinding>,
+) {
+    let rect = full_image_rect(img)
+    if config.expect_theme is .Some(theme) {
+        match theme {
+            .Dark => {
+                if bg.lum >= 0.25 {
+                    findings.push(LintFinding {
+                        rule: "theme-palette",
+                        severity: .Error,
+                        message: "The background is too light for a dark theme.",
+                        rect,
+                        measured: .Some(bg.lum),
+                        threshold: .Some(0.25),
+                    })
+                }
+            }
+            .Light => {
+                if bg.lum <= 0.50 {
+                    findings.push(LintFinding {
+                        rule: "theme-palette",
+                        severity: .Error,
+                        message: "The background is too dark for a light theme.",
+                        rect,
+                        measured: .Some(bg.lum),
+                        threshold: .Some(0.50),
+                    })
+                }
+            }
+        }
+    }
+    if config.expect_bg is .Some(expected) {
+        let expected_oklab = srgb_to_oklab(expected.r, expected.g, expected.b)
+        let de = oklab_delta_e(bg.oklab, expected_oklab)
+        if de > config.bg_max_delta_e {
+            findings.push(LintFinding {
+                rule: "theme-palette",
+                severity: .Error,
+                message: "The background color does not match the expected color.",
+                rect,
+                measured: .Some(de),
+                threshold: .Some(config.bg_max_delta_e),
+            })
+        }
+    }
+}
+
+priv fn collect_low_contrast_findings(
+    img: view image.Image,
+    config: view LintConfig,
+    mut findings: Vec<LintFinding>,
+) {
+    let pixels = img.pixels.view_of()
+    let w = img.w
+    let h = img.h
+    let stride_w = w.to_u64()
+    let tiles: Vec<LowTile> = []
+    let y0: u32 = 0u32
+    while y0 < h {
+        let th = std.num.min<u32>(16u32, h - y0)
+        let x0: u32 = 0u32
+        while x0 < w {
+            let tw = std.num.min<u32>(16u32, w - x0)
+            let ratio = tile_low_contrast_ratio(pixels, stride_w, x0, y0, tw, th)
+            if ratio is .Some(value) {
+                if value < config.min_contrast {
+                    let tile = LowTile { rect: Rect { x: x0, y: y0, w: tw, h: th }, ratio: value }
+                    tiles.push(tile)
+                }
+            }
+            x0 += 16u32
+        }
+        y0 += 16u32
+    }
+    if tiles.is_empty() {
+        return
+    }
+    let used = Vec.zeroed_u8(tiles.len())
+    let i: u64 = 0u64
+    while i < tiles.len() {
+        if used[i] == 0u8 {
+            used[i] = 1u8
+            let rect = tiles[i].rect
+            let ratio = tiles[i].ratio
+            let changed = true
+            while changed {
+                changed = false
+                let j: u64 = 0u64
+                while j < tiles.len() {
+                    if used[j] == 0u8 && rect.intersects_or_touches(tiles[j].rect, 4u32) {
+                        rect = rect.union(tiles[j].rect)
+                        ratio = std.f64.min(ratio, tiles[j].ratio)
+                        used[j] = 1u8
+                        changed = true
+                    }
+                    j += 1u64
+                }
+            }
+            findings.push(LintFinding {
+                rule: "low-contrast",
+                severity: .Error,
+                message: "Foreground content has contrast below the minimum.",
+                rect: .Some(rect),
+                measured: .Some(ratio),
+                threshold: .Some(config.min_contrast),
+            })
+        }
+        i += 1u64
+    }
+}
+
+priv fn tile_low_contrast_ratio(
+    pixels: [u8],
+    stride_w: u64,
+    x0: u32,
+    y0: u32,
+    tw: u32,
+    th: u32,
+) -> Option<f64> {
+    let buckets: Map<u32, BucketStat> = Map.new<u32, BucketStat>()
+    let y: u32 = 0u32
+    while y < th {
+        let x: u32 = 0u32
+        while x < tw {
+            add_pixel_bucket(mut buckets, pixels, stride_w, x0 + x, y0 + y)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    let bg = background_from_buckets(buckets)
+    let fg_count: u64 = 0u64
+    let fg_lum_sum: f64 = 0.0
+    let y2: u32 = 0u32
+    while y2 < th {
+        let x2: u32 = 0u32
+        while x2 < tw {
+            let at = ((y0 + y2).to_u64() * stride_w + (x0 + x2).to_u64()) * 4u64
+            let r = pixels[at]
+            let g = pixels[at + 1u64]
+            let b = pixels[at + 2u64]
+            let a = pixels[at + 3u64]
+            if oklab_delta_e(rgba_to_oklab(r, g, b, a), bg.oklab) >= 0.035 {
+                fg_count += 1u64
+                fg_lum_sum += rgba_relative_luminance(r, g, b, a)
+            }
+            x2 += 1u32
+        }
+        y2 += 1u32
+    }
+    let tile_pixels = tw.to_u64() * th.to_u64()
+    if fg_count < 4u64 || fg_count * 100u64 > tile_pixels * 60u64 {
+        return .None
+    }
+    let fg_lum = fg_lum_sum / fg_count.to_f64()
+    .Some(wcag_contrast_ratio(bg.lum, fg_lum))
+}
+
+priv fn build_foreground_mask(img: view image.Image, bg: BgInfo) -> Vec<u8> {
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let pixels = img.pixels.view_of()
+    let mask = Vec.zeroed_u8(w * h)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let idx = y * w + x
+            let at = idx * 4u64
+            let r = pixels[at]
+            let g = pixels[at + 1u64]
+            let b = pixels[at + 2u64]
+            let a = pixels[at + 3u64]
+            if oklab_delta_e(rgba_to_oklab(r, g, b, a), bg.oklab) >= 0.08 {
+                mask[idx] = 1u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    mask
+}
+
+priv fn collect_edge_clipping_findings(
+    img: view image.Image,
+    fg: [u8],
+    mut findings: Vec<LintFinding>,
+) {
+    let w = img.w
+    let h = img.h
+    if w < 16u32 || h < 16u32 {
+        return
+    }
+    let bleeds = EdgeBleeds {
+        top: edge_has_full_bleed(fg, w, h, Edge.Top),
+        bottom: edge_has_full_bleed(fg, w, h, Edge.Bottom),
+        left: edge_has_full_bleed(fg, w, h, Edge.Left),
+        right: edge_has_full_bleed(fg, w, h, Edge.Right),
+    }
+    scan_edge(fg, w, h, Edge.Top, bleeds, mut findings)
+    scan_edge(fg, w, h, Edge.Bottom, bleeds, mut findings)
+    scan_edge(fg, w, h, Edge.Left, bleeds, mut findings)
+    scan_edge(fg, w, h, Edge.Right, bleeds, mut findings)
+}
+
+priv fn edge_length(w: u32, h: u32, edge: Edge) -> u32 {
+    match edge {
+        .Top | .Bottom => w,
+        .Left | .Right => h,
+    }
+}
+
+priv fn edge_position_foreground(fg: [u8], w: u32, h: u32, edge: Edge, pos: u32) -> bool {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let p = pos.to_u64()
+    match edge {
+        .Top => pixel_foreground(fg, w64, p, 0u64) || pixel_foreground(fg, w64, p, 1u64),
+        .Bottom => pixel_foreground(fg, w64, p, h64 - 1u64) || pixel_foreground(fg, w64, p, h64 - 2u64),
+        .Left => pixel_foreground(fg, w64, 0u64, p) || pixel_foreground(fg, w64, 1u64, p),
+        .Right => pixel_foreground(fg, w64, w64 - 1u64, p) || pixel_foreground(fg, w64, w64 - 2u64, p),
+    }
+}
+
+priv fn pixel_foreground(fg: [u8], stride_w: u64, x: u64, y: u64) -> bool {
+    fg[y * stride_w + x] != 0u8
+}
+
+priv fn edge_has_full_bleed(fg: [u8], w: u32, h: u32, edge: Edge) -> bool {
+    let edge_len = edge_length(w, h, edge)
+    let i: u32 = 0u32
+    let run: u32 = 0u32
+    while i < edge_len {
+        if edge_position_foreground(fg, w, h, edge, i) {
+            run += 1u32
+        } else {
+            if run.to_u64() * 100u64 > edge_len.to_u64() * 55u64 {
+                return true
+            }
+            run = 0u32
+        }
+        i += 1u32
+    }
+    run.to_u64() * 100u64 > edge_len.to_u64() * 55u64
+}
+
+priv fn scan_edge(
+    fg: [u8],
+    w: u32,
+    h: u32,
+    edge: Edge,
+    bleeds: EdgeBleeds,
+    mut findings: Vec<LintFinding>,
+) {
+    let edge_len = edge_length(w, h, edge)
+    let i: u32 = 0u32
+    let run_start: u32 = 0u32
+    let run_len: u32 = 0u32
+    while i <= edge_len {
+        let here = i < edge_len && edge_position_foreground(fg, w, h, edge, i)
+        if here {
+            if run_len == 0u32 {
+                run_start = i
+            }
+            run_len += 1u32
+        } else {
+            if run_len > 0u32 {
+                consider_edge_run(fg, w, h, edge, bleeds, run_start, run_len, mut findings)
+                run_len = 0u32
+            }
+        }
+        i += 1u32
+    }
+}
+
+priv fn consider_edge_run(
+    fg: [u8],
+    w: u32,
+    h: u32,
+    edge: Edge,
+    bleeds: EdgeBleeds,
+    start: u32,
+    len: u32,
+    mut findings: Vec<LintFinding>,
+) {
+    if len < 3u32 {
+        return
+    }
+    let edge_len = edge_length(w, h, edge)
+    if len.to_u64() * 100u64 > edge_len.to_u64() * 55u64 {
+        return
+    }
+    let end = start + len
+    match edge {
+        .Top => {
+            if start == 0u32 && bleeds.left {
+                return
+            }
+            if end == w && bleeds.right {
+                return
+            }
+        }
+        .Bottom => {
+            if start == 0u32 && bleeds.left {
+                return
+            }
+            if end == w && bleeds.right {
+                return
+            }
+        }
+        .Left => {
+            if start == 0u32 && bleeds.top {
+                return
+            }
+            if end == h && bleeds.bottom {
+                return
+            }
+        }
+        .Right => {
+            if start == 0u32 && bleeds.top {
+                return
+            }
+            if end == h && bleeds.bottom {
+                return
+            }
+        }
+    }
+    if !has_inward_support(fg, w, h, edge, start, len) {
+        return
+    }
+    let message = match edge {
+        .Top => "A foreground element is clipped at the top edge.",
+        .Bottom => "A foreground element is clipped at the bottom edge.",
+        .Left => "A foreground element is clipped at the left edge.",
+        .Right => "A foreground element is clipped at the right edge.",
+    }
+    findings.push(LintFinding {
+        rule: "edge-clipping",
+        severity: .Warning,
+        message,
+        rect: .Some(edge_run_rect(w, h, edge, start, len)),
+        measured: .None,
+        threshold: .None,
+    })
+}
+
+priv fn has_inward_support(
+    fg: [u8],
+    w: u32,
+    h: u32,
+    edge: Edge,
+    start: u32,
+    len: u32,
+) -> bool {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let start64 = start.to_u64()
+    let len64 = len.to_u64()
+    let d: u64 = 2u64
+    while d <= 5u64 {
+        match edge {
+            .Top => {
+                if d < h64 {
+                    let p: u64 = 0u64
+                    while p < len64 {
+                        if pixel_foreground(fg, w64, start64 + p, d) {
+                            return true
+                        }
+                        p += 1u64
+                    }
+                }
+            }
+            .Bottom => {
+                if d < h64 {
+                    let row = h64 - 1u64 - d
+                    let p: u64 = 0u64
+                    while p < len64 {
+                        if pixel_foreground(fg, w64, start64 + p, row) {
+                            return true
+                        }
+                        p += 1u64
+                    }
+                }
+            }
+            .Left => {
+                if d < w64 {
+                    let p: u64 = 0u64
+                    while p < len64 {
+                        if pixel_foreground(fg, w64, d, start64 + p) {
+                            return true
+                        }
+                        p += 1u64
+                    }
+                }
+            }
+            .Right => {
+                if d < w64 {
+                    let col = w64 - 1u64 - d
+                    let p: u64 = 0u64
+                    while p < len64 {
+                        if pixel_foreground(fg, w64, col, start64 + p) {
+                            return true
+                        }
+                        p += 1u64
+                    }
+                }
+            }
+        }
+        d += 1u64
+    }
+    false
+}
+
+priv fn edge_run_rect(w: u32, h: u32, edge: Edge, start: u32, len: u32) -> Rect {
+    let depth_x = std.num.min<u32>(6u32, w)
+    let depth_y = std.num.min<u32>(6u32, h)
+    match edge {
+        .Top => Rect { x: start, y: 0u32, w: len, h: depth_y },
+        .Bottom => Rect { x: start, y: h - depth_y, w: len, h: depth_y },
+        .Left => Rect { x: 0u32, y: start, w: depth_x, h: len },
+        .Right => Rect { x: w - depth_x, y: start, w: depth_x, h: len },
+    }
+}
+
+priv fn collect_alignment_findings(
+    img: view image.Image,
+    fg: [u8],
+    mut findings: Vec<LintFinding>,
+) {
+    let components = extract_components(fg, img.w, img.h)
+    let i: u64 = 0u64
+    while i < components.len() {
+        let a = components[i]
+        let j = i + 1u64
+        while j < components.len() {
+            check_alignment_pair(a, components[j], mut findings)
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn extract_components(fg: [u8], w: u32, h: u32) -> Vec<Rect> {
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let visited = Vec.zeroed_u8(w64 * h64)
+    let queue = std.VecDeque.with_capacity<u64>(64u64)
+    let max_w = (w64 * 4u64) / 5u64
+    let max_h = (h64 * 4u64) / 5u64
+    let components: Vec<Rect> = []
+    let y: u64 = 0u64
+    while y < h64 {
+        let x: u64 = 0u64
+        while x < w64 {
+            let idx = y * w64 + x
+            if fg[idx] != 0u8 && visited[idx] == 0u8 {
+                queue.clear()
+                visited[idx] = 1u8
+                queue.push_back(idx)
+                let min_x = x
+                let max_x = x
+                let min_y = y
+                let max_y = y
+                while !queue.is_empty() {
+                    let cur = queue.pop_front() ?? 0u64
+                    let cx = cur % w64
+                    let cy = cur / w64
+                    if cx < min_x {
+                        min_x = cx
+                    }
+                    if cx > max_x {
+                        max_x = cx
+                    }
+                    if cy < min_y {
+                        min_y = cy
+                    }
+                    if cy > max_y {
+                        max_y = cy
+                    }
+                    let dy_i: i64 = -1i64
+                    while dy_i <= 1i64 {
+                        let dx_i: i64 = -1i64
+                        while dx_i <= 1i64 {
+                            if !(dx_i == 0i64 && dy_i == 0i64) {
+                                let nx_i = cx.to_i64() + dx_i
+                                let ny_i = cy.to_i64() + dy_i
+                                if nx_i >= 0i64 && ny_i >= 0i64 && nx_i < w64.to_i64() && ny_i < h64.to_i64() {
+                                    let nx = nx_i.to_u64()
+                                    let ny = ny_i.to_u64()
+                                    let nidx = ny * w64 + nx
+                                    if fg[nidx] != 0u8 && visited[nidx] == 0u8 {
+                                        visited[nidx] = 1u8
+                                        queue.push_back(nidx)
+                                    }
+                                }
+                            }
+                            dx_i += 1i64
+                        }
+                        dy_i += 1i64
+                    }
+                }
+                let bw = max_x - min_x + 1u64
+                let bh = max_y - min_y + 1u64
+                if bw >= 8u64 && bh >= 8u64 && bw <= max_w && bh <= max_h {
+                    let rect = Rect {
+                        x: min_x.to_u32(),
+                        y: min_y.to_u32(),
+                        w: bw.to_u32(),
+                        h: bh.to_u32(),
+                    }
+                    components.push(rect)
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    components
+}
+
+priv fn check_alignment_pair(a: Rect, b: Rect, mut findings: Vec<LintFinding>) {
+    let a_right = a.x + a.w
+    let b_right = b.x + b.w
+    let a_bottom = a.y + a.h
+    let b_bottom = b.y + b.h
+    let separated_h = a_right <= b.x || b_right <= a.x
+    let separated_v = a_bottom <= b.y || b_bottom <= a.y
+    if separated_h {
+        let height_diff = abs_diff_u32(a.h, b.h)
+        let min_h = std.num.min<u32>(a.h, b.h)
+        let overlap = overlap_len(a.y, a_bottom, b.y, b_bottom)
+        if height_diff <= 6u32 && overlap.to_u64() * 2u64 > min_h.to_u64() {
+            let top_diff = abs_diff_u32(a.y, b.y)
+            let ay2 = a.y.to_u64() * 2u64 + a.h.to_u64()
+            let by2 = b.y.to_u64() * 2u64 + b.h.to_u64()
+            let center_y_diff = abs_diff_u64(ay2, by2) / 2u64
+            if top_diff >= 1u32 && top_diff <= 6u32 && center_y_diff >= 1u64 && center_y_diff <= 6u64 {
+                let message = "Sibling controls are misaligned by $top_diff pixels."
+                findings.push(LintFinding {
+                    rule: "alignment",
+                    severity: .Warning,
+                    message,
+                    rect: .Some(a.union(b)),
+                    measured: .Some(top_diff.to_f64()),
+                    threshold: .None,
+                })
+                return
+            }
+        }
+    }
+    if separated_v {
+        let width_diff = abs_diff_u32(a.w, b.w)
+        let min_w = std.num.min<u32>(a.w, b.w)
+        let overlap = overlap_len(a.x, a_right, b.x, b_right)
+        if width_diff <= 6u32 && overlap.to_u64() * 2u64 > min_w.to_u64() {
+            let left_diff = abs_diff_u32(a.x, b.x)
+            let ax2 = a.x.to_u64() * 2u64 + a.w.to_u64()
+            let bx2 = b.x.to_u64() * 2u64 + b.w.to_u64()
+            let center_x_diff = abs_diff_u64(ax2, bx2) / 2u64
+            if left_diff >= 1u32 && left_diff <= 6u32 && center_x_diff >= 1u64 && center_x_diff <= 6u64 {
+                let message = "Sibling controls are misaligned by $left_diff pixels."
+                findings.push(LintFinding {
+                    rule: "alignment",
+                    severity: .Warning,
+                    message,
+                    rect: .Some(a.union(b)),
+                    measured: .Some(left_diff.to_f64()),
+                    threshold: .None,
+                })
+            }
+        }
+    }
+}
+
+priv fn overlap_len(a0: u32, a1: u32, b0: u32, b1: u32) -> u32 {
+    let lo = std.num.max<u32>(a0, b0)
+    let hi = std.num.min<u32>(a1, b1)
+    if hi > lo {
+        hi - lo
+    } else {
+        0u32
+    }
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}

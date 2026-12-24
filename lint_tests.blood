@@ -1,0 +1,275 @@
+namespace bloodshot
+
+test "clean aligned UI screenshot passes every visual lint rule" {
+    let cfg = LintConfig.default()
+    let img = clean_ui(Rgb8 { r: 255u8, g: 255u8, b: 255u8 }, Rgb8 { r: 26u8, g: 26u8, b: 26u8 })
+    let result = lint_image(img, cfg)
+    assert result.passed
+    assert result.findings.is_empty()
+    assert result.width == 120u32
+    assert result.height == 80u32
+}
+
+test "solid, transparent, and empty screens trigger blank-screen" {
+    let cfg = LintConfig.default()
+    let solid = make_image(64u32, 64u32, Rgb8 { r: 240u8, g: 240u8, b: 240u8 })
+    let solid_result = lint_image(solid, cfg)
+    assert !solid_result.passed
+    assert has_rule(solid_result, "blank-screen")
+    assert count_rule(solid_result, "blank-screen") == 1u64
+
+    let transparent = image.Image {
+        w: 32u32,
+        h: 32u32,
+        pixels: Vec.zeroed_u8(32u64 * 32u64 * 4u64),
+    }
+    let transparent_result = lint_image(transparent, cfg)
+    assert !transparent_result.passed
+    assert has_rule(transparent_result, "blank-screen")
+
+    let empty = image.Image { w: 0u32, h: 0u32, pixels: Vec.new<u8>() }
+    let empty_result = lint_image(empty, cfg)
+    assert !empty_result.passed
+    assert has_rule(empty_result, "blank-screen")
+
+    // A blank screen skips content rules but still checks the theme palette.
+    let theme_cfg = LintConfig { expect_theme: .Some(.Dark), ..LintConfig.default() }
+    let themed = lint_image(solid, theme_cfg)
+    assert !themed.passed
+    assert has_rule(themed, "blank-screen")
+    assert has_rule(themed, "theme-palette")
+    assert !has_rule(themed, "low-contrast")
+    assert !has_rule(themed, "edge-clipping")
+    assert !has_rule(themed, "alignment")
+}
+
+test "light-gray strokes trigger low-contrast while black strokes pass" {
+    let cfg = LintConfig.default()
+    let low = image_with_bars(Rgb8 { r: 160u8, g: 160u8, b: 160u8 })
+    let low_result = lint_image(low, cfg)
+    assert !low_result.passed
+    let found = false
+    for finding in low_result.findings {
+        if finding.rule == "low-contrast" {
+            found = true
+            assert finding.severity == Severity.Error
+            if finding.measured is .Some(measured) {
+                assert measured < 4.5
+            } else {
+                assert false
+            }
+            if finding.threshold is .Some(threshold) {
+                assert threshold == 4.5
+            } else {
+                assert false
+            }
+            if finding.rect is .Some(rect) {
+                assert rect.w > 0u32 && rect.h > 0u32
+                assert rect.x + rect.w <= 120u32
+                assert rect.y + rect.h <= 80u32
+            } else {
+                assert false
+            }
+        }
+    }
+    assert found
+
+    let black = image_with_bars(Rgb8 { r: 0u8, g: 0u8, b: 0u8 })
+    let black_result = lint_image(black, cfg)
+    assert black_result.passed
+    assert black_result.findings.is_empty()
+}
+
+test "clipped box triggers edge-clipping while a full-width top bar does not" {
+    let cfg = LintConfig.default()
+    let ink = Rgb8 { r: 26u8, g: 26u8, b: 26u8 }
+    let white = Rgb8 { r: 255u8, g: 255u8, b: 255u8 }
+
+    let clipped = make_image(120u32, 80u32, white)
+    fill_rect(mut clipped, 0u32, 40u32, 20u32, 20u32, ink)
+    let clipped_result = lint_image(clipped, cfg)
+    assert !clipped_result.passed
+    assert has_rule(clipped_result, "edge-clipping")
+    for finding in clipped_result.findings {
+        if finding.rule == "edge-clipping" {
+            assert finding.severity == Severity.Warning
+            if finding.rect is .Some(rect) {
+                assert rect.x == 0u32
+            } else {
+                assert false
+            }
+        }
+    }
+
+    let nav = make_image(120u32, 80u32, white)
+    fill_rect(mut nav, 0u32, 0u32, 120u32, 24u32, ink)
+    let nav_result = lint_image(nav, cfg)
+    assert !has_rule(nav_result, "edge-clipping")
+    assert nav_result.passed
+    assert nav_result.findings.is_empty()
+}
+
+test "misaligned sibling buttons trigger alignment while aligned buttons pass" {
+    let cfg = LintConfig.default()
+    let ink = Rgb8 { r: 26u8, g: 26u8, b: 26u8 }
+    let white = Rgb8 { r: 255u8, g: 255u8, b: 255u8 }
+
+    let off = make_image(120u32, 80u32, white)
+    fill_rect(mut off, 20u32, 40u32, 30u32, 20u32, ink)
+    fill_rect(mut off, 70u32, 43u32, 30u32, 20u32, ink)
+    let off_result = lint_image(off, cfg)
+    assert !off_result.passed
+    assert count_rule(off_result, "alignment") == 1u64
+    for finding in off_result.findings {
+        if finding.rule == "alignment" {
+            assert finding.severity == Severity.Warning
+            if finding.measured is .Some(measured) {
+                assert measured == 3.0
+            } else {
+                assert false
+            }
+            if finding.rect is .Some(rect) {
+                assert rect.x == 20u32 && rect.y == 40u32
+                assert rect.w == 80u32 && rect.h == 23u32
+            } else {
+                assert false
+            }
+        }
+    }
+
+    let aligned = make_image(120u32, 80u32, white)
+    fill_rect(mut aligned, 20u32, 40u32, 30u32, 20u32, ink)
+    fill_rect(mut aligned, 70u32, 40u32, 30u32, 20u32, ink)
+    let aligned_result = lint_image(aligned, cfg)
+    assert aligned_result.passed
+    assert aligned_result.findings.is_empty()
+}
+
+test "theme and background expectations flag mismatches and accept matches" {
+    let white = parse_hex_rgb("#ffffff")?
+    let dark = parse_hex_rgb("#121212")?
+    let white_ui = clean_ui(white, Rgb8 { r: 26u8, g: 26u8, b: 26u8 })
+    let dark_ui = clean_ui(dark, Rgb8 { r: 240u8, g: 240u8, b: 240u8 })
+
+    let expect_dark = LintConfig { expect_theme: .Some(.Dark), ..LintConfig.default() }
+    let white_result = lint_image(white_ui, expect_dark)
+    assert !white_result.passed
+    assert has_rule(white_result, "theme-palette")
+    for finding in white_result.findings {
+        if finding.rule == "theme-palette" {
+            assert finding.severity == Severity.Error
+            if finding.measured is .Some(measured) {
+                assert measured >= 0.25
+            } else {
+                assert false
+            }
+            if finding.threshold is .Some(threshold) {
+                assert threshold == 0.25
+            } else {
+                assert false
+            }
+        }
+    }
+
+    let dark_result = lint_image(dark_ui, expect_dark)
+    assert dark_result.passed
+    assert dark_result.findings.is_empty()
+
+    let expect_light = LintConfig { expect_theme: .Some(.Light), ..LintConfig.default() }
+    let dark_light_result = lint_image(dark_ui, expect_light)
+    assert !dark_light_result.passed
+    assert has_rule(dark_light_result, "theme-palette")
+    let white_light_result = lint_image(white_ui, expect_light)
+    assert white_light_result.passed
+
+    let expect_white = LintConfig { expect_bg: .Some(white), ..LintConfig.default() }
+    let matching = lint_image(white_ui, expect_white)
+    assert matching.passed
+    assert matching.findings.is_empty()
+
+    let expect_black = LintConfig {
+        expect_bg: .Some(Rgb8 { r: 0u8, g: 0u8, b: 0u8 }),
+        ..LintConfig.default()
+    }
+    let wrong = lint_image(white_ui, expect_black)
+    assert !wrong.passed
+    assert has_rule(wrong, "theme-palette")
+    for finding in wrong.findings {
+        if finding.rule == "theme-palette" {
+            if finding.measured is .Some(measured) {
+                assert measured > 0.08
+            } else {
+                assert false
+            }
+            if finding.threshold is .Some(threshold) {
+                assert threshold == 0.08
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+priv fn clean_ui(bg: Rgb8, fg: Rgb8) -> image.Image {
+    let img = make_image(120u32, 80u32, bg)
+    fill_rect(mut img, 20u32, 20u32, 30u32, 20u32, fg)
+    fill_rect(mut img, 70u32, 20u32, 30u32, 20u32, fg)
+    img
+}
+
+priv fn image_with_bars(color: Rgb8) -> image.Image {
+    let img = make_image(120u32, 80u32, Rgb8 { r: 255u8, g: 255u8, b: 255u8 })
+    fill_rect(mut img, 20u32, 20u32, 40u32, 4u32, color)
+    fill_rect(mut img, 20u32, 32u32, 40u32, 4u32, color)
+    fill_rect(mut img, 20u32, 44u32, 40u32, 4u32, color)
+    img
+}
+
+priv fn make_image(w: u32, h: u32, fill: Rgb8) -> image.Image {
+    let pixels = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let img = image.Image { w, h, pixels }
+    fill_rect(mut img, 0u32, 0u32, w, h, fill)
+    img
+}
+
+priv fn fill_rect(mut img: image.Image, x: u32, y: u32, w: u32, h: u32, color: Rgb8) {
+    let x_end = x + w
+    let y_end = y + h
+    let py = y
+    while py < y_end {
+        let px = x
+        while px < x_end {
+            set_pixel(mut img, px, py, color)
+            px += 1u32
+        }
+        py += 1u32
+    }
+}
+
+priv fn set_pixel(mut img: image.Image, x: u32, y: u32, color: Rgb8) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    let dst = img.pixels.view_of_mut()
+    dst[at] = color.r
+    dst[at + 1u64] = color.g
+    dst[at + 2u64] = color.b
+    dst[at + 3u64] = 255u8
+}
+
+priv fn has_rule(result: view LintResult, rule: str) -> bool {
+    for finding in result.findings {
+        if finding.rule == rule {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_rule(result: view LintResult, rule: str) -> u64 {
+    let count: u64 = 0u64
+    for finding in result.findings {
+        if finding.rule == rule {
+            count += 1u64
+        }
+    }
+    count
+}
