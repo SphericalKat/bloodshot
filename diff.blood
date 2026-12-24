@@ -1,0 +1,522 @@
+namespace bloodshot
+
+/// Compares `expected` and `actual` RGBA8 images using `config`.
+/// Never panics or traps on dimension mismatch: returns `DiffResult { passed: false, dimension_mismatch: true, ... }`.
+pub fn compare_images(
+    expected: view image.Image,
+    actual: view image.Image,
+    config: view DiffConfig,
+) -> DiffResult {
+    if expected.w != actual.w || expected.h != actual.h {
+        return dimension_mismatch_result(expected, actual)
+    }
+    if !buffer_valid(expected) || !buffer_valid(actual) {
+        return invalid_buffer_result(expected, actual)
+    }
+    if config.ignore_masks.is_empty() {
+        let fast = fast_match_summary(expected, actual, config)
+        if fast is .Some(text) {
+            return passing_result(expected.w, expected.h, move text)
+        }
+    }
+    let w = expected.w
+    let h = actual.h
+    let ep = expected.pixels.view_of()
+    let ap = actual.pixels.view_of()
+    let masks = config.ignore_masks.view_of()
+    let exact = config.max_delta_e == 0.0
+    let tolerant = config.max_delta_e > 0.0
+    let accum = ScanAccum {
+        compared_pixels: 0u64,
+        masked_pixels: 0u64,
+        mismatched_pixels: 0u64,
+        sum_delta_e: 0.0,
+        max_delta_e: 0.0,
+        overall_dirty: .None,
+    }
+    let cells: Map<u64, Rect> = Map.new<u64, Rect>()
+    for y in 0..h {
+        for x in 0..w {
+            if is_masked(masks, x, y) {
+                accum.masked_pixels += 1u64
+            } else {
+                accum.compared_pixels += 1u64
+                let at = pixel_offset(w, x, y)
+                let er = ep[at]
+                let eg = ep[at + 1u64]
+                let eb = ep[at + 2u64]
+                let ea = ep[at + 3u64]
+                let ar = ap[at]
+                let ag = ap[at + 1u64]
+                let ab = ap[at + 2u64]
+                let aa = ap[at + 3u64]
+                let max_ch = max_channel_delta(er, eg, eb, ea, ar, ag, ab, aa)
+                if max_ch != 0u8 && !(tolerant && max_ch <= 1u8) {
+                    let de = pixel_delta_e(er, eg, eb, ea, ar, ag, ab, aa, exact)
+                    accum.sum_delta_e += de
+                    if de > accum.max_delta_e {
+                        accum.max_delta_e = de
+                    }
+                    if exact || de > config.max_delta_e {
+                        accum.mismatched_pixels += 1u64
+                        accum.overall_dirty = .Some(grow_rect(accum.overall_dirty, x, y))
+                        add_dirty_pixel(mut cells, x, y)
+                    }
+                }
+            }
+        }
+    }
+    let total = w.to_u64() * h.to_u64()
+    let mismatch_pct = if accum.compared_pixels == 0u64 {
+        0.0
+    } else {
+        (accum.mismatched_pixels.to_f64() * 100.0) / accum.compared_pixels.to_f64()
+    }
+    let mean_delta_e = if accum.compared_pixels == 0u64 {
+        0.0
+    } else {
+        accum.sum_delta_e / accum.compared_pixels.to_f64()
+    }
+    let dirty_regions = cluster_dirty_regions(cells, config.cluster_gap, config.max_dirty_regions)
+    let shift: Option<ShiftEstimate> = if accum.mismatched_pixels > 0u64 && config.max_shift > 0u32 {
+        match accum.overall_dirty {
+            .Some(dirty) => estimate_shift(expected, actual, config, dirty, masks),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let passed = accum.mismatched_pixels == 0u64 || mismatch_pct <= config.max_mismatch_pct
+    let summary = build_summary(
+        passed,
+        tolerant,
+        accum.mismatched_pixels,
+        mismatch_pct,
+        dirty_regions.len(),
+        shift,
+    )
+    DiffResult {
+        passed,
+        dimension_mismatch: false,
+        expected_w: expected.w,
+        expected_h: expected.h,
+        actual_w: actual.w,
+        actual_h: actual.h,
+        total_pixels: total,
+        compared_pixels: accum.compared_pixels,
+        masked_pixels: accum.masked_pixels,
+        mismatched_pixels: accum.mismatched_pixels,
+        mismatch_pct,
+        mean_delta_e,
+        max_delta_e: accum.max_delta_e,
+        overall_dirty: accum.overall_dirty,
+        dirty_regions,
+        shift,
+        summary,
+    }
+}
+
+@derive(Copy)
+priv struct ScanAccum {
+    compared_pixels: u64,
+    masked_pixels: u64,
+    mismatched_pixels: u64,
+    sum_delta_e: f64,
+    max_delta_e: f64,
+    overall_dirty: Option<Rect>,
+}
+
+@derive(Copy)
+priv struct ShiftSample {
+    x: u32,
+    y: u32,
+    lab: Oklab,
+}
+
+priv fn buffer_valid(img: view image.Image) -> bool {
+    let bytes = img.pixels.len()
+    bytes % 4u64 == 0u64 && bytes / 4u64 == img.w.to_u64() * img.h.to_u64()
+}
+
+priv fn passing_result(w: u32, h: u32, move summary: str) -> DiffResult {
+    let total = w.to_u64() * h.to_u64()
+    DiffResult {
+        passed: true,
+        dimension_mismatch: false,
+        expected_w: w,
+        expected_h: h,
+        actual_w: w,
+        actual_h: h,
+        total_pixels: total,
+        compared_pixels: total,
+        masked_pixels: 0u64,
+        mismatched_pixels: 0u64,
+        mismatch_pct: 0.0,
+        mean_delta_e: 0.0,
+        max_delta_e: 0.0,
+        overall_dirty: .None,
+        dirty_regions: [],
+        shift: .None,
+        summary,
+    }
+}
+
+priv fn dimension_mismatch_result(expected: view image.Image, actual: view image.Image) -> DiffResult {
+    DiffResult {
+        passed: false,
+        dimension_mismatch: true,
+        expected_w: expected.w,
+        expected_h: expected.h,
+        actual_w: actual.w,
+        actual_h: actual.h,
+        total_pixels: expected.w.to_u64() * expected.h.to_u64(),
+        compared_pixels: 0u64,
+        masked_pixels: 0u64,
+        mismatched_pixels: 0u64,
+        mismatch_pct: 0.0,
+        mean_delta_e: 0.0,
+        max_delta_e: 0.0,
+        overall_dirty: .None,
+        dirty_regions: [],
+        shift: .None,
+        summary: "Image dimensions differ: expected ${expected.w}x${expected.h}, got ${actual.w}x${actual.h}.",
+    }
+}
+
+priv fn invalid_buffer_result(expected: view image.Image, actual: view image.Image) -> DiffResult {
+    DiffResult {
+        passed: false,
+        dimension_mismatch: true,
+        expected_w: expected.w,
+        expected_h: expected.h,
+        actual_w: actual.w,
+        actual_h: actual.h,
+        total_pixels: expected.w.to_u64() * expected.h.to_u64(),
+        compared_pixels: 0u64,
+        masked_pixels: 0u64,
+        mismatched_pixels: 0u64,
+        mismatch_pct: 0.0,
+        mean_delta_e: 0.0,
+        max_delta_e: 0.0,
+        overall_dirty: .None,
+        dirty_regions: [],
+        shift: .None,
+        summary: "Invalid pixel buffer: expected ${expected.pixels.len()} bytes for ${expected.w}x${expected.h}, got ${actual.pixels.len()} bytes for ${actual.w}x${actual.h}.",
+    }
+}
+
+priv fn fast_match_summary(
+    expected: view image.Image,
+    actual: view image.Image,
+    config: view DiffConfig,
+) -> Option<str> {
+    if config.max_delta_e == 0.0 {
+        let matched = try {
+            image.diff(expected, actual, image.DiffOptions.exact())?.passed()
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false
+        }
+        if matched {
+            return .Some("Images match.")
+        }
+        return .None
+    }
+    if config.max_delta_e > 0.0 {
+        let matched = try {
+            image.diff(expected, actual, image.DiffOptions.within(1u8))?.passed()
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false
+        }
+        if matched {
+            return .Some("Images match within perceptual tolerance.")
+        }
+    }
+    .None
+}
+
+priv fn build_summary(
+    passed: bool,
+    tolerant: bool,
+    mismatched_pixels: u64,
+    mismatch_pct: f64,
+    region_count: u64,
+    shift: Option<ShiftEstimate>,
+) -> str {
+    if mismatched_pixels == 0u64 {
+        if tolerant {
+            return "Images match within perceptual tolerance."
+        }
+        return "Images match."
+    }
+    let pct = std.text.fmt_f64_fixed(mismatch_pct, 2u64)
+    let pixel_word = if mismatched_pixels == 1u64 { "pixel" } else { "pixels" }
+    let regions = if region_count == 1u64 { "1 region" } else { "$region_count regions" }
+    let lead = if passed {
+        "Found $mismatched_pixels mismatched $pixel_word ($pct%) across $regions, within the allowed mismatch tolerance"
+    } else {
+        "Found $mismatched_pixels mismatched $pixel_word ($pct%) across $regions"
+    }
+    match shift {
+        .Some(s) => "$lead; estimated shift dx=${s.dx}, dy=${s.dy}.",
+        .None => "$lead.",
+    }
+}
+
+priv fn is_masked(masks: [Rect], x: u32, y: u32) -> bool {
+    for m in masks {
+        if m.contains(x, y) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pixel_offset(w: u32, x: u32, y: u32) -> u64 {
+    (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+}
+
+priv fn max_channel_delta(er: u8, eg: u8, eb: u8, ea: u8, ar: u8, ag: u8, ab: u8, aa: u8) -> u8 {
+    let dr = abs_u8_delta(er, ar)
+    let dg = abs_u8_delta(eg, ag)
+    let db = abs_u8_delta(eb, ab)
+    let da = abs_u8_delta(ea, aa)
+    std.num.max<u8>(std.num.max<u8>(dr, dg), std.num.max<u8>(db, da))
+}
+
+priv fn abs_u8_delta(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn pixel_delta_e(
+    er: u8,
+    eg: u8,
+    eb: u8,
+    ea: u8,
+    ar: u8,
+    ag: u8,
+    ab: u8,
+    aa: u8,
+    exact: bool,
+) -> f64 {
+    let de = oklab_delta_e(rgba_to_oklab(er, eg, eb, ea), rgba_to_oklab(ar, ag, ab, aa))
+    if exact {
+        let alpha_gap = std.f64.abs(ea.to_f64() - aa.to_f64()) / 255.0
+        return de + alpha_gap
+    }
+    de
+}
+
+priv fn grow_rect(dirty: Option<Rect>, x: u32, y: u32) -> Rect {
+    match dirty {
+        .None => Rect { x, y, w: 1u32, h: 1u32 },
+        .Some(r) => {
+            let x0 = std.num.min<u32>(r.x, x)
+            let y0 = std.num.min<u32>(r.y, y)
+            let x1 = std.num.max<u32>(r.x + r.w, x + 1u32)
+            let y1 = std.num.max<u32>(r.y + r.h, y + 1u32)
+            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        },
+    }
+}
+
+priv fn cell_key(cx: u32, cy: u32) -> u64 {
+    (cy.to_u64() << 32u32) | cx.to_u64()
+}
+
+priv fn add_dirty_pixel(mut cells: Map<u64, Rect>, x: u32, y: u32) {
+    let key = cell_key(x / 8u32, y / 8u32)
+    match cells.lookup(key) {
+        .Some(r) => {
+            cells.insert(key, grow_rect(.Some(r), x, y))
+        },
+        .None => {
+            cells.insert(key, Rect { x, y, w: 1u32, h: 1u32 })
+        },
+    }
+}
+
+priv fn cluster_dirty_regions(cells: Map<u64, Rect>, gap: u32, max_regions: u64) -> Vec<Rect> {
+    let rects = cells.values()
+    let merged = merge_touching_rects(move rects, gap)
+    merged.sort_by { a, b => compare_dirty_rects(a, b) }
+    if merged.len() > max_regions {
+        merged.truncate(max_regions)
+    }
+    merged
+}
+
+priv fn merge_touching_rects(move initial: Vec<Rect>, gap: u32) -> Vec<Rect> {
+    let current = initial
+    loop {
+        let next: Vec<Rect> = Vec.with_capacity(current.len())
+        let merged_any: bool = false
+        for r in current {
+            let placed: bool = false
+            for i in 0..next.len() {
+                if next[i].intersects_or_touches(r, gap) {
+                    next[i] = Rect.union(next[i], r)
+                    placed = true
+                    merged_any = true
+                    break
+                }
+            }
+            if !placed {
+                next.push(r)
+            }
+        }
+        if !merged_any {
+            return next
+        }
+        current = move next
+    }
+}
+
+priv fn compare_dirty_rects(a: Rect, b: Rect) -> Ordering {
+    let area_a = a.area()
+    let area_b = b.area()
+    if area_a > area_b {
+        return Ordering.Less
+    }
+    if area_a < area_b {
+        return Ordering.Greater
+    }
+    if a.y < b.y {
+        return Ordering.Less
+    }
+    if a.y > b.y {
+        return Ordering.Greater
+    }
+    if a.x < b.x {
+        return Ordering.Less
+    }
+    if a.x > b.x {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn estimate_shift(
+    expected: view image.Image,
+    actual: view image.Image,
+    config: view DiffConfig,
+    dirty: Rect,
+    masks: [Rect],
+) -> Option<ShiftEstimate> {
+    let w = expected.w
+    let h = expected.h
+    let max_shift = config.max_shift
+    let win_x0 = if dirty.x > max_shift { dirty.x - max_shift } else { 0u32 }
+    let win_y0 = if dirty.y > max_shift { dirty.y - max_shift } else { 0u32 }
+    let dirty_x1 = dirty.x.to_u64() + dirty.w.to_u64()
+    let dirty_y1 = dirty.y.to_u64() + dirty.h.to_u64()
+    let win_x1 = std.num.min<u64>(w.to_u64(), dirty_x1 + max_shift.to_u64())
+    let win_y1 = std.num.min<u64>(h.to_u64(), dirty_y1 + max_shift.to_u64())
+    let win_w = (win_x1 - win_x0.to_u64()).to_u32()
+    let win_h = (win_y1 - win_y0.to_u64()).to_u32()
+    let stride = std.num.max<u32>(1u32, std.num.max<u32>(win_w, win_h) / 40u32)
+    let ep = expected.pixels.view_of()
+    let ap = actual.pixels.view_of()
+    let samples: Vec<ShiftSample> = []
+    let sy: u64 = win_y0.to_u64()
+    while sy < win_y1 {
+        let sx: u64 = win_x0.to_u64()
+        while sx < win_x1 {
+            let px = sx.to_u32()
+            let py = sy.to_u32()
+            if !is_masked(masks, px, py) {
+                let at = pixel_offset(w, px, py)
+                let lab = rgba_to_oklab(ep[at], ep[at + 1u64], ep[at + 2u64], ep[at + 3u64])
+                samples.push(ShiftSample { x: px, y: py, lab })
+            }
+            sx += stride.to_u64()
+        }
+        sy += stride.to_u64()
+    }
+    if samples.is_empty() {
+        return .None
+    }
+    let zero_sum: f64 = 0.0
+    for s in samples {
+        zero_sum += sample_error(ep, ap, w, s.x, s.y, s.lab, s.x, s.y, config.max_delta_e)
+    }
+    let err0 = zero_sum / samples.len().to_f64()
+    if err0 <= 1e-6 {
+        return .None
+    }
+    let limit = max_shift.to_i32()
+    let best_err: f64 = std.f64.MAX
+    let best_dx: i32 = 0i32
+    let best_dy: i32 = 0i32
+    let dy: i32 = -limit
+    while dy <= limit {
+        let dx: i32 = -limit
+        while dx <= limit {
+            let sum: f64 = 0.0
+            let valid: u64 = 0u64
+            for s in samples {
+                let tx = s.x.to_i64() + dx.to_i64()
+                let ty = s.y.to_i64() + dy.to_i64()
+                if tx >= 0i64 && ty >= 0i64 && tx < w.to_i64() && ty < h.to_i64() {
+                    let ax = tx.to_u32()
+                    let ay = ty.to_u32()
+                    if !is_masked(masks, ax, ay) {
+                        sum += sample_error(ep, ap, w, s.x, s.y, s.lab, ax, ay, config.max_delta_e)
+                        valid += 1u64
+                    }
+                }
+            }
+            if valid > 0u64 && valid * 2u64 >= samples.len() {
+                let mean = sum / valid.to_f64()
+                let dist = abs_i32(dx) + abs_i32(dy)
+                let best_dist = abs_i32(best_dx) + abs_i32(best_dy)
+                if mean < best_err - 1e-9 || (std.f64.abs(mean - best_err) <= 1e-9 && dist < best_dist) {
+                    best_err = mean
+                    best_dx = dx
+                    best_dy = dy
+                }
+            }
+            dx += 1i32
+        }
+        dy += 1i32
+    }
+    let confidence = std.f64.clamp(1.0 - (best_err / err0), 0.0, 1.0)
+    if (best_dx != 0i32 || best_dy != 0i32) && confidence >= 0.5 {
+        return .Some(ShiftEstimate { dx: best_dx, dy: best_dy, confidence })
+    }
+    .None
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0i32 { -v } else { v }
+}
+
+priv fn sample_error(
+    ep: [u8],
+    ap: [u8],
+    w: u32,
+    sx: u32,
+    sy: u32,
+    expected_lab: Oklab,
+    ax: u32,
+    ay: u32,
+    max_delta_e: f64,
+) -> f64 {
+    let eat = pixel_offset(w, sx, sy)
+    let aat = pixel_offset(w, ax, ay)
+    let er = ep[eat]
+    let eg = ep[eat + 1u64]
+    let eb = ep[eat + 2u64]
+    let ea = ep[eat + 3u64]
+    let ar = ap[aat]
+    let ag = ap[aat + 1u64]
+    let ab = ap[aat + 2u64]
+    let aa = ap[aat + 3u64]
+    let max_ch = max_channel_delta(er, eg, eb, ea, ar, ag, ab, aa)
+    if max_ch == 0u8 {
+        return 0.0
+    }
+    if max_delta_e > 0.0 && max_ch <= 1u8 {
+        return 0.0
+    }
+    oklab_delta_e(expected_lab, rgba_to_oklab(ar, ag, ab, aa))
+}

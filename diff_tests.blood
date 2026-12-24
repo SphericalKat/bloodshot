@@ -1,0 +1,240 @@
+namespace bloodshot
+
+test "exact match and plus or minus one LSB noise pass by default and fail in exact mode" {
+    let expected = diff_solid_image(8u32, 8u32, 128u8, 128u8, 128u8, 255u8)
+    diff_set_pixel(mut expected, 0u32, 0u32, 1u8, 1u8, 1u8, 255u8)
+    let actual = diff_clone_image(expected)
+    let cfg = DiffConfig.default()
+
+    let same = compare_images(expected, actual, cfg)
+    assert same.passed
+    assert !same.dimension_mismatch
+    assert same.total_pixels == 64u64
+    assert same.compared_pixels == 64u64
+    assert same.masked_pixels == 0u64
+    assert same.mismatched_pixels == 0u64
+    assert same.mismatch_pct == 0.0
+    assert same.mean_delta_e == 0.0
+    assert same.max_delta_e == 0.0
+    assert same.overall_dirty is .None
+    assert same.dirty_regions.is_empty()
+    assert same.shift is .None
+    assert same.summary == "Images match within perceptual tolerance."
+
+    cfg.max_delta_e = 0.0
+    let same_exact = compare_images(expected, actual, cfg)
+    assert same_exact.passed
+    assert same_exact.summary == "Images match."
+    cfg.max_delta_e = 0.02
+
+    diff_set_pixel(mut actual, 0u32, 0u32, 2u8, 1u8, 0u8, 255u8)
+    diff_set_pixel(mut actual, 1u32, 0u32, 129u8, 128u8, 127u8, 255u8)
+    let noisy = compare_images(expected, actual, cfg)
+    assert noisy.passed
+    assert noisy.mismatched_pixels == 0u64
+    assert noisy.compared_pixels == 64u64
+    assert noisy.mismatch_pct == 0.0
+    assert noisy.dirty_regions.is_empty()
+    assert noisy.summary == "Images match within perceptual tolerance."
+
+    cfg.max_delta_e = 0.0
+    let exact = compare_images(expected, actual, cfg)
+    assert !exact.passed
+    assert exact.mismatched_pixels == 2u64
+    assert exact.mismatch_pct == 3.125
+    assert exact.max_delta_e > 0.0
+    assert exact.overall_dirty == .Some(Rect { x: 0u32, y: 0u32, w: 2u32, h: 1u32 })
+    assert exact.dirty_regions.len() == 1u64
+    assert exact.dirty_regions[0] == Rect { x: 0u32, y: 0u32, w: 2u32, h: 1u32 }
+}
+
+test "dimension mismatch and malformed buffers report failure without trapping" {
+    let small = diff_solid_image(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+    let tall = diff_solid_image(4u32, 5u32, 10u8, 20u8, 30u8, 255u8)
+    let res = compare_images(small, tall, DiffConfig.default())
+    assert !res.passed
+    assert res.dimension_mismatch
+    assert res.expected_w == 4u32
+    assert res.expected_h == 4u32
+    assert res.actual_w == 4u32
+    assert res.actual_h == 5u32
+    assert res.mismatched_pixels == 0u64
+    assert res.compared_pixels == 0u64
+    assert res.total_pixels == 16u64
+    assert res.summary == "Image dimensions differ: expected 4x4, got 4x5."
+
+    let wide = diff_solid_image(5u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+    let res_wide = compare_images(small, wide, DiffConfig.default())
+    assert !res_wide.passed
+    assert res_wide.dimension_mismatch
+    assert res_wide.actual_w == 5u32
+    assert res_wide.actual_h == 4u32
+
+    let broken = image.Image { w: 4u32, h: 4u32, pixels: [1u8, 2u8, 3u8] }
+    let bad = compare_images(small, broken, DiffConfig.default())
+    assert !bad.passed
+    assert bad.dimension_mismatch
+    assert bad.mismatched_pixels == 0u64
+    assert bad.summary.starts_with("Invalid pixel buffer")
+}
+
+test "ignore_masks exclude dynamic regions and still catch changes outside them" {
+    let expected = diff_solid_image(32u32, 32u32, 24u8, 28u8, 36u8, 255u8)
+    let actual = diff_clone_image(expected)
+    let clock = Rect { x: 24u32, y: 0u32, w: 8u32, h: 8u32 }
+    diff_fill_rect(mut actual, clock, 240u8, 30u8, 30u8, 255u8)
+    let cfg = DiffConfig { ignore_masks: [clock], ..DiffConfig.default() }
+    let masked = compare_images(expected, actual, cfg)
+    assert masked.passed
+    assert !masked.dimension_mismatch
+    assert masked.mismatched_pixels == 0u64
+    assert masked.masked_pixels == 64u64
+    assert masked.compared_pixels == 960u64
+    assert masked.total_pixels == 1024u64
+    assert masked.mismatch_pct == 0.0
+    assert masked.overall_dirty is .None
+    assert masked.dirty_regions.is_empty()
+    assert masked.shift is .None
+
+    diff_set_pixel(mut actual, 3u32, 5u32, 255u8, 255u8, 255u8, 255u8)
+    let changed = compare_images(expected, actual, cfg)
+    assert !changed.passed
+    assert changed.mismatched_pixels == 1u64
+    assert changed.masked_pixels == 64u64
+    assert changed.compared_pixels == 960u64
+    assert changed.mean_delta_e > 0.0
+    assert changed.max_delta_e > 0.0
+    assert changed.overall_dirty == .Some(Rect { x: 3u32, y: 5u32, w: 1u32, h: 1u32 })
+    assert changed.dirty_regions.len() == 1u64
+    assert changed.dirty_regions[0] == Rect { x: 3u32, y: 5u32, w: 1u32, h: 1u32 }
+}
+
+test "max_mismatch_pct allows small mismatch rates and rejects rates above the limit" {
+    let expected = diff_solid_image(10u32, 10u32, 40u8, 40u8, 40u8, 255u8)
+    let actual = diff_clone_image(expected)
+    diff_set_pixel(mut actual, 2u32, 2u32, 250u8, 250u8, 250u8, 255u8)
+    let cfg = DiffConfig.default()
+
+    let zero_tol = compare_images(expected, actual, cfg)
+    assert !zero_tol.passed
+    assert zero_tol.mismatched_pixels == 1u64
+    assert zero_tol.mismatch_pct == 1.0
+
+    cfg.max_mismatch_pct = 2.0
+    let lenient = compare_images(expected, actual, cfg)
+    assert lenient.passed
+    assert lenient.mismatched_pixels == 1u64
+    assert lenient.mismatch_pct == 1.0
+
+    cfg.max_mismatch_pct = 1.0
+    let boundary = compare_images(expected, actual, cfg)
+    assert boundary.passed
+
+    cfg.max_mismatch_pct = 0.5
+    let strict = compare_images(expected, actual, cfg)
+    assert !strict.passed
+
+    diff_set_pixel(mut actual, 5u32, 5u32, 250u8, 250u8, 250u8, 255u8)
+    cfg.max_mismatch_pct = 1.5
+    let above = compare_images(expected, actual, cfg)
+    assert above.mismatched_pixels == 2u64
+    assert above.mismatch_pct == 2.0
+    assert !above.passed
+}
+
+test "dirty regions are tight, ordered by area, and merge within cluster_gap" {
+    let expected = diff_solid_image(64u32, 64u32, 20u8, 20u8, 20u8, 255u8)
+    let actual = diff_clone_image(expected)
+    diff_fill_rect(mut actual, Rect { x: 4u32, y: 4u32, w: 6u32, h: 6u32 }, 240u8, 240u8, 240u8, 255u8)
+    diff_fill_rect(mut actual, Rect { x: 40u32, y: 40u32, w: 3u32, h: 3u32 }, 240u8, 240u8, 240u8, 255u8)
+    let cfg = DiffConfig.default()
+    let res = compare_images(expected, actual, cfg)
+    assert !res.passed
+    assert res.mismatched_pixels == 45u64
+    assert res.dirty_regions.len() == 2u64
+    assert res.dirty_regions[0] == Rect { x: 4u32, y: 4u32, w: 6u32, h: 6u32 }
+    assert res.dirty_regions[1] == Rect { x: 40u32, y: 40u32, w: 3u32, h: 3u32 }
+    assert res.overall_dirty == .Some(Rect { x: 4u32, y: 4u32, w: 39u32, h: 39u32 })
+
+    let pair_expected = diff_solid_image(32u32, 32u32, 10u8, 10u8, 10u8, 255u8)
+    let pair_actual = diff_clone_image(pair_expected)
+    diff_set_pixel(mut pair_actual, 7u32, 10u32, 250u8, 250u8, 250u8, 255u8)
+    diff_set_pixel(mut pair_actual, 12u32, 10u32, 250u8, 250u8, 250u8, 255u8)
+    let merged = compare_images(pair_expected, pair_actual, cfg)
+    assert merged.mismatched_pixels == 2u64
+    assert merged.dirty_regions.len() == 1u64
+    assert merged.dirty_regions[0] == Rect { x: 7u32, y: 10u32, w: 6u32, h: 1u32 }
+
+    cfg.cluster_gap = 2u32
+    let split = compare_images(pair_expected, pair_actual, cfg)
+    assert split.mismatched_pixels == 2u64
+    assert split.dirty_regions.len() == 2u64
+    assert split.dirty_regions[0] == Rect { x: 7u32, y: 10u32, w: 1u32, h: 1u32 }
+    assert split.dirty_regions[1] == Rect { x: 12u32, y: 10u32, w: 1u32, h: 1u32 }
+}
+
+test "shift detection recovers block translation and stays silent on in-place color changes" {
+    let expected = diff_solid_image(64u32, 64u32, 30u8, 40u8, 50u8, 255u8)
+    let block = Rect { x: 20u32, y: 20u32, w: 12u32, h: 12u32 }
+    diff_fill_rect(mut expected, block, 220u8, 200u8, 80u8, 255u8)
+    let moved = diff_clone_image(expected)
+    diff_fill_rect(mut moved, block, 30u8, 40u8, 50u8, 255u8)
+    diff_fill_rect(mut moved, Rect { x: 25u32, y: 17u32, w: 12u32, h: 12u32 }, 220u8, 200u8, 80u8, 255u8)
+    let cfg = DiffConfig.default()
+    let res = compare_images(expected, moved, cfg)
+    assert !res.passed
+    assert res.mismatched_pixels > 0u64
+    assert res.shift.is_some()
+    let shift = res.shift ?? ShiftEstimate { dx: 0i32, dy: 0i32, confidence: 0.0 }
+    assert shift.dx == 5i32
+    assert shift.dy == -3i32
+    assert shift.confidence >= 0.7
+
+    let recolored = diff_clone_image(expected)
+    diff_fill_rect(mut recolored, block, 120u8, 120u8, 120u8, 255u8)
+    let recolored_res = compare_images(expected, recolored, cfg)
+    assert !recolored_res.passed
+    assert recolored_res.mismatched_pixels > 0u64
+    assert recolored_res.shift is .None
+}
+
+priv fn diff_solid_image(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let count = w.to_u64() * h.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+        i += 1u64
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn diff_clone_image(img: view image.Image) -> image.Image {
+    image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+}
+
+priv fn diff_set_pixel(mut img: image.Image, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    let dst = img.pixels.view_of_mut()
+    dst[at] = r
+    dst[at + 1u64] = g
+    dst[at + 2u64] = b
+    dst[at + 3u64] = a
+}
+
+priv fn diff_fill_rect(mut img: image.Image, rect: Rect, r: u8, g: u8, b: u8, a: u8) {
+    let stride = img.w.to_u64()
+    let dst = img.pixels.view_of_mut()
+    for y in rect.y.to_u64()..rect.y.to_u64() + rect.h.to_u64() {
+        for x in rect.x.to_u64()..rect.x.to_u64() + rect.w.to_u64() {
+            let at = (y * stride + x) * 4u64
+            dst[at] = r
+            dst[at + 1u64] = g
+            dst[at + 2u64] = b
+            dst[at + 3u64] = a
+        }
+    }
+}
