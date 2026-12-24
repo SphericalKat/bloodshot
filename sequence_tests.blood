@@ -1,0 +1,210 @@
+namespace bloodshot
+
+test "smooth animation passes with accurate frame deltas" {
+    let frames: Vec<image.Image> = [
+        frame_with_block(100u32, 100u32, 10u32, 40u32, 12u32, 12u32),
+        frame_with_block(100u32, 100u32, 14u32, 40u32, 12u32, 12u32),
+        frame_with_block(100u32, 100u32, 18u32, 40u32, 12u32, 12u32),
+        frame_with_block(100u32, 100u32, 22u32, 40u32, 12u32, 12u32),
+    ]
+    let result = analyze_sequence(frames, SequenceConfig { expect_change: true })?
+    assert result.passed
+    assert result.frame_count == 4u32
+    assert result.width == 100u32 && result.height == 100u32
+    assert result.findings.is_empty()
+    assert result.deltas.len() == 3u64
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let delta = result.deltas[i]
+        assert delta.from_frame == i.to_u32()
+        assert delta.to_frame == (i + 1u64).to_u32()
+        assert delta.changed_pct > 0.5 && delta.changed_pct < 1.5
+        assert delta.mean_delta_e > 0.001
+        assert delta.max_delta_e > 0.3
+        assert delta.mean_luminance > 0.0
+        let dirty = delta.dirty_rect ?? Rect { x: 0u32, y: 0u32, w: 0u32, h: 0u32 }
+        assert dirty.x == 10u32 + i.to_u32() * 4u32
+        assert dirty.y == 40u32
+        assert dirty.w == 16u32 && dirty.h == 12u32
+        i += 1u64
+    }
+}
+
+test "no-op fires only when change is expected" {
+    let frames: Vec<image.Image> = [
+        dark_frame(20u32, 20u32),
+        dark_frame(20u32, 20u32),
+        dark_frame(20u32, 20u32),
+    ]
+    let expected = analyze_sequence(frames, SequenceConfig { expect_change: true })?
+    assert !expected.passed
+    assert expected.findings.len() == 1u64
+    let finding = expected.findings[0]
+    assert finding.rule == "no-op"
+    assert finding.frame_start == 0u32
+    assert finding.frame_end == 2u32
+    assert finding.measured == .Some(0.0)
+    let quiet = analyze_sequence(frames, SequenceConfig {})?
+    assert quiet.passed
+    assert quiet.findings.is_empty()
+}
+
+test "single-frame white flash is reported as flicker on frames 0 to 2" {
+    let frames: Vec<image.Image> = [
+        dark_frame(32u32, 32u32),
+        white_frame(32u32, 32u32),
+        dark_frame(32u32, 32u32),
+    ]
+    let result = analyze_sequence(frames, SequenceConfig {})?
+    assert !result.passed
+    assert result.findings.len() == 1u64
+    let finding = result.findings[0]
+    assert finding.rule == "flicker"
+    assert finding.frame_start == 0u32
+    assert finding.frame_end == 2u32
+    let measured = finding.measured ?? 0.0
+    assert measured >= 0.35
+}
+
+test "abrupt unreverted layout shift is reported as layout-jump" {
+    let frames: Vec<image.Image> = [
+        frame_with_block(40u32, 40u32, 0u32, 0u32, 40u32, 20u32),
+        frame_with_block(40u32, 40u32, 0u32, 20u32, 40u32, 20u32),
+    ]
+    let result = analyze_sequence(frames, SequenceConfig {})?
+    assert !result.passed
+    assert result.findings.len() == 1u64
+    let finding = result.findings[0]
+    assert finding.rule == "layout-jump"
+    assert finding.frame_start == 0u32
+    assert finding.frame_end == 1u32
+    let measured = finding.measured ?? 0.0
+    assert measured >= 45.0
+    assert result.deltas[0].changed_pct >= 50.0
+}
+
+test "frozen prefix in a moving sequence is reported as stutter" {
+    let frames: Vec<image.Image> = [
+        dark_frame(20u32, 20u32),
+        dark_frame(20u32, 20u32),
+        dark_frame(20u32, 20u32),
+        dark_frame(20u32, 20u32),
+        frame_with_block(20u32, 20u32, 5u32, 5u32, 10u32, 10u32),
+    ]
+    let result = analyze_sequence(frames, SequenceConfig { stutter_frames: 3 })?
+    assert !result.passed
+    assert result.findings.len() == 1u64
+    let finding = result.findings[0]
+    assert finding.rule == "stutter"
+    assert finding.frame_start == 0u32
+    assert finding.frame_end == 3u32
+    assert finding.measured == .Some(4.0)
+}
+
+test "one-LSB channel rounding is absorbed unless the threshold is zero" {
+    let frames: Vec<image.Image> = [
+        solid_frame(20u32, 20u32, 20u8, 20u8, 20u8),
+        frame_with_patch(20u32, 20u32, 4u32, 4u32, 4u32, 4u32, 21u8, 21u8, 21u8),
+    ]
+    let tolerant = analyze_sequence(frames, SequenceConfig { expect_change: true })?
+    assert tolerant.deltas[0].changed_pct == 0.0
+    assert tolerant.deltas[0].mean_delta_e == 0.0
+    assert tolerant.deltas[0].max_delta_e == 0.0
+    assert tolerant.deltas[0].dirty_rect is .None
+    assert !tolerant.passed
+    let strict = analyze_sequence(
+        frames,
+        SequenceConfig { pixel_delta_e_threshold: 0.0 },
+    )?
+    assert strict.deltas[0].changed_pct == 4.0
+    assert strict.deltas[0].mean_delta_e > 0.0
+    assert strict.deltas[0].dirty_rect is .Some(_)
+    assert strict.passed
+}
+
+test "sequence validation rejects empty, single, zero-sized, and mismatched frames" {
+    let config = SequenceConfig {}
+    let empty: Vec<image.Image> = []
+    assert (try analyze_sequence(empty, config)) is .Err(.InvalidArg { .. })
+    let single: Vec<image.Image> = [dark_frame(8u32, 8u32)]
+    assert (try analyze_sequence(single, config)) is .Err(.InvalidArg { .. })
+    let mismatch: Vec<image.Image> = [dark_frame(8u32, 8u32), dark_frame(8u32, 10u32)]
+    assert (try analyze_sequence(mismatch, config)) is .Err(.InvalidArg { .. })
+    let zero: Vec<image.Image> = [
+        image.Image { w: 0u32, h: 0u32, pixels: [] },
+        image.Image { w: 0u32, h: 0u32, pixels: [] },
+    ]
+    assert (try analyze_sequence(zero, config)) is .Err(.InvalidArg { .. })
+    let short_pixels: Vec<image.Image> = [
+        dark_frame(4u32, 4u32),
+        image.Image { w: 4u32, h: 4u32, pixels: [0u8, 0u8, 0u8, 255u8] },
+    ]
+    assert (try analyze_sequence(short_pixels, config)) is .Err(.InvalidArg { .. })
+}
+
+priv fn dark_frame(w: u32, h: u32) -> image.Image {
+    solid_frame(w, h, 20u8, 20u8, 20u8)
+}
+
+priv fn white_frame(w: u32, h: u32) -> image.Image {
+    solid_frame(w, h, 255u8, 255u8, 255u8)
+}
+
+priv fn solid_frame(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let pixels = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    let count = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+        i += 1u64
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn frame_with_block(
+    w: u32,
+    h: u32,
+    bx: u32,
+    by: u32,
+    bw: u32,
+    bh: u32,
+) -> image.Image {
+    frame_with_patch(w, h, bx, by, bw, bh, 255u8, 255u8, 255u8)
+}
+
+priv fn frame_with_patch(
+    w: u32,
+    h: u32,
+    bx: u32,
+    by: u32,
+    bw: u32,
+    bh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> image.Image {
+    let pixels = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let inside = x >= bx && x < bx + bw && y >= by && y < by + bh
+            if inside {
+                pixels.push(r)
+                pixels.push(g)
+                pixels.push(b)
+            } else {
+                pixels.push(20u8)
+                pixels.push(20u8)
+                pixels.push(20u8)
+            }
+            pixels.push(255u8)
+            x += 1u32
+        }
+        y += 1u32
+    }
+    image.Image { w, h, pixels }
+}

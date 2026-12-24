@@ -1,0 +1,375 @@
+namespace bloodshot
+
+/// Analyzes an ordered sequence of 2 or more identically-sized frames.
+/// Fails with `BloodshotError.InvalidArg` if `frames.len() < 2`, if any frame has
+/// zero width or height, if frame dimensions differ from `frames[0]`, or if a
+/// pixel buffer does not hold `w * h * 4` bytes.
+/// Computes `deltas` for each consecutive frame pair and detects `"no-op"`,
+/// `"flicker"`, `"layout-jump"`, and `"stutter"` anomalies.
+pub fn analyze_sequence(
+    frames: [image.Image],
+    config: view SequenceConfig,
+) -> SequenceResult fails { BloodshotError } {
+    if frames.len() < 2u64 {
+        fail BloodshotError.InvalidArg { message: "a sequence needs at least two frames" }
+    }
+    let w = frames[0].w
+    let h = frames[0].h
+    if w == 0u32 || h == 0u32 {
+        fail BloodshotError.InvalidArg { message: "frame dimensions must be positive" }
+    }
+    let total_pixels = w.to_u64() * h.to_u64()
+    let expected_bytes = total_pixels * 4u64
+    let i: u64 = 0u64
+    while i < frames.len() {
+        if frames[i].w != w || frames[i].h != h {
+            fail BloodshotError.InvalidArg { message: "all frames must have the same dimensions" }
+        }
+        if frames[i].pixels.len() != expected_bytes {
+            fail BloodshotError.InvalidArg { message: "frame $i has an invalid pixel buffer size" }
+        }
+        i += 1u64
+    }
+    let lums = frame_luminances(frames, total_pixels)
+    let deltas = compute_deltas(frames, config, w, total_pixels, lums)
+    let findings = detect_findings(frames, config, deltas, lums, w, h, total_pixels)
+    let passed = findings.is_empty()
+    SequenceResult {
+        passed,
+        frame_count: frames.len().to_u32(),
+        width: w,
+        height: h,
+        deltas,
+        findings,
+    }
+}
+
+@derive(Copy)
+priv struct PairMetrics {
+    changed_pixels: u64,
+    sum_delta_e: f64,
+    max_delta_e: f64,
+    dirty_rect: Option<Rect>,
+}
+
+priv fn frame_luminances(frames: [image.Image], total_pixels: u64) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(frames.len())
+    for frame in frames {
+        let pixels = frame.pixels.view_of()
+        let sum: f64 = 0.0
+        let p: u64 = 0u64
+        while p < total_pixels {
+            let at = p * 4u64
+            sum += rgba_relative_luminance(
+                pixels[at],
+                pixels[at + 1u64],
+                pixels[at + 2u64],
+                pixels[at + 3u64],
+            )
+            p += 1u64
+        }
+        out.push(sum / total_pixels.to_f64())
+    }
+    out
+}
+
+priv fn compute_deltas(
+    frames: [image.Image],
+    config: view SequenceConfig,
+    w: u32,
+    total_pixels: u64,
+    lums: [f64],
+) -> Vec<FrameDelta> {
+    let pair_count = frames.len() - 1u64
+    let out = Vec.with_capacity<FrameDelta>(pair_count)
+    let i: u64 = 0u64
+    while i < pair_count {
+        let metrics = pair_change(
+            frames[i],
+            frames[i + 1u64],
+            config.pixel_delta_e_threshold,
+            w,
+            total_pixels,
+        )
+        out.push(FrameDelta {
+            from_frame: i.to_u32(),
+            to_frame: (i + 1u64).to_u32(),
+            changed_pct: percent_of(metrics.changed_pixels, total_pixels),
+            mean_delta_e: metrics.sum_delta_e / total_pixels.to_f64(),
+            max_delta_e: metrics.max_delta_e,
+            mean_luminance: lums[i + 1u64],
+            dirty_rect: metrics.dirty_rect,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn pair_change(
+    a: view image.Image,
+    b: view image.Image,
+    threshold: f64,
+    w: u32,
+    total_pixels: u64,
+) -> PairMetrics {
+    let ap = a.pixels.view_of()
+    let bp = b.pixels.view_of()
+    let w64 = w.to_u64()
+    let changed: u64 = 0u64
+    let sum_de: f64 = 0.0
+    let max_de: f64 = 0.0
+    let dirty: Option<Rect> = .None
+    let p: u64 = 0u64
+    while p < total_pixels {
+        let at = p * 4u64
+        let r1 = ap[at]
+        let g1 = ap[at + 1u64]
+        let b1 = ap[at + 2u64]
+        let a1 = ap[at + 3u64]
+        let r2 = bp[at]
+        let g2 = bp[at + 1u64]
+        let b2 = bp[at + 2u64]
+        let a2 = bp[at + 3u64]
+        if r1 != r2 || g1 != g2 || b1 != b2 || a1 != a2 {
+            let max_byte = max_channel_diff(r1, g1, b1, a1, r2, g2, b2, a2)
+            let absorbed = threshold > 0.0 && max_byte <= 1u8
+            if !absorbed {
+                let de = oklab_delta_e(
+                    rgba_to_oklab(r1, g1, b1, a1),
+                    rgba_to_oklab(r2, g2, b2, a2),
+                )
+                sum_de += de
+                if de > max_de {
+                    max_de = de
+                }
+                if threshold == 0.0 || de > threshold {
+                    changed += 1u64
+                    let pixel = Rect {
+                        x: (p % w64).to_u32(),
+                        y: (p / w64).to_u32(),
+                        w: 1u32,
+                        h: 1u32,
+                    }
+                    dirty = match dirty {
+                        .Some(r) => .Some(Rect.union(r, pixel)),
+                        .None => .Some(pixel),
+                    }
+                }
+            }
+        }
+        p += 1u64
+    }
+    PairMetrics {
+        changed_pixels: changed,
+        sum_delta_e: sum_de,
+        max_delta_e: max_de,
+        dirty_rect: dirty,
+    }
+}
+
+priv fn max_channel_diff(r1: u8, g1: u8, b1: u8, a1: u8, r2: u8, g2: u8, b2: u8, a2: u8) -> u8 {
+    let dr = byte_diff(r1, r2)
+    let dg = byte_diff(g1, g2)
+    let db = byte_diff(b1, b2)
+    let da = byte_diff(a1, a2)
+    std.num.max<u8>(std.num.max<u8>(dr, dg), std.num.max<u8>(db, da))
+}
+
+priv fn byte_diff(x: u8, y: u8) -> u8 {
+    if x > y { x - y } else { y - x }
+}
+
+priv fn percent_of(count: u64, total: u64) -> f64 {
+    (count.to_f64() * 100.0) / total.to_f64()
+}
+
+priv fn detect_findings(
+    frames: [image.Image],
+    config: view SequenceConfig,
+    deltas: [FrameDelta],
+    lums: [f64],
+    w: u32,
+    h: u32,
+    total_pixels: u64,
+) -> Vec<SequenceFinding> {
+    let findings: Vec<SequenceFinding> = []
+    if config.expect_change {
+        let no_op = detect_no_op(frames, config, deltas, w, total_pixels)
+        if no_op is .Some(finding) {
+            findings.push(move finding)
+        }
+    }
+    let flicker_hit = detect_flicker(mut findings, config, lums)
+    detect_layout_jumps(mut findings, deltas, config, w, h, total_pixels, flicker_hit)
+    detect_stutter(mut findings, deltas, config)
+    findings
+}
+
+priv fn detect_no_op(
+    frames: [image.Image],
+    config: view SequenceConfig,
+    deltas: [FrameDelta],
+    w: u32,
+    total_pixels: u64,
+) -> Option<SequenceFinding> {
+    let max_consecutive: f64 = 0.0
+    for delta in deltas {
+        if delta.changed_pct > max_consecutive {
+            max_consecutive = delta.changed_pct
+        }
+    }
+    let last = frames.len() - 1u64
+    let overall = pair_change(
+        frames[0],
+        frames[last],
+        config.pixel_delta_e_threshold,
+        w,
+        total_pixels,
+    )
+    let overall_pct = percent_of(overall.changed_pixels, total_pixels)
+    if max_consecutive < 0.05 || overall_pct < 0.05 {
+        return .Some(SequenceFinding {
+            rule: "no-op",
+            message: "frames 0 to $last show no visible change",
+            frame_start: 0u32,
+            frame_end: last.to_u32(),
+            measured: .Some(overall_pct),
+        })
+    }
+    .None
+}
+
+priv fn detect_flicker(
+    mut findings: Vec<SequenceFinding>,
+    config: view SequenceConfig,
+    lums: [f64],
+) -> Vec<u8> {
+    let n = lums.len()
+    let hit = Vec.zeroed_u8(n)
+    let flash = config.flash_threshold
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        let d_in = lums[i] - lums[i - 1u64]
+        let d_out = lums[i + 1u64] - lums[i]
+        let reverses = (d_in > 0.0 && d_out < 0.0) || (d_in < 0.0 && d_out > 0.0)
+        let returns = std.f64.abs(lums[i + 1u64] - lums[i - 1u64]) <= flash * 0.5
+        if std.f64.abs(d_in) >= flash && std.f64.abs(d_out) >= flash && reverses && returns {
+            hit[i - 1u64] = 1u8
+            hit[i] = 1u8
+            hit[i + 1u64] = 1u8
+            findings.push(SequenceFinding {
+                rule: "flicker",
+                message: "frame $i flashes and returns to the previous level",
+                frame_start: (i - 1u64).to_u32(),
+                frame_end: (i + 1u64).to_u32(),
+                measured: .Some(std.f64.abs(d_in)),
+            })
+        }
+        i += 1u64
+    }
+    hit
+}
+
+priv fn detect_layout_jumps(
+    mut findings: Vec<SequenceFinding>,
+    deltas: [FrameDelta],
+    config: view SequenceConfig,
+    w: u32,
+    h: u32,
+    total_pixels: u64,
+    flicker_hit: [u8],
+) {
+    let min_dim = std.num.min<u32>(w, h).to_f64()
+    let centroid_limit = 0.35 * min_dim
+    let count = deltas.len()
+    let i: u64 = 0u64
+    while i < count {
+        let cur = deltas[i]
+        let skipped = flicker_hit[i] != 0u8 || flicker_hit[i + 1u64] != 0u8
+        if !skipped {
+            let dirty_area_pct = match cur.dirty_rect {
+                .Some(r) => percent_of(r.area(), total_pixels),
+                .None => 0.0,
+            }
+            let centroid_jump: f64 = 0.0
+            if i > 0u64 && flicker_hit[i - 1u64] == 0u8 {
+                let prev = deltas[i - 1u64]
+                if prev.dirty_rect is .Some(r_prev) {
+                    if cur.dirty_rect is .Some(r_cur) {
+                        centroid_jump = centroid_distance(r_prev, r_cur)
+                    }
+                }
+            }
+            let large_area = dirty_area_pct >= config.jump_area_pct_threshold
+                && cur.changed_pct >= 15.0
+            let moving_far = centroid_jump >= centroid_limit && dirty_area_pct >= 10.0
+            if large_area || moving_far {
+                let next = i + 1u64
+                findings.push(SequenceFinding {
+                    rule: "layout-jump",
+                    message: "content jumps sharply between frame $i and frame $next",
+                    frame_start: i.to_u32(),
+                    frame_end: next.to_u32(),
+                    measured: .Some(dirty_area_pct),
+                })
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn centroid_distance(a: Rect, b: Rect) -> f64 {
+    let ax = a.x.to_f64() + a.w.to_f64() * 0.5
+    let ay = a.y.to_f64() + a.h.to_f64() * 0.5
+    let bx = b.x.to_f64() + b.w.to_f64() * 0.5
+    let by = b.y.to_f64() + b.h.to_f64() * 0.5
+    let dx = bx - ax
+    let dy = by - ay
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn detect_stutter(
+    mut findings: Vec<SequenceFinding>,
+    deltas: [FrameDelta],
+    config: view SequenceConfig,
+) {
+    if config.stutter_frames < 2u32 {
+        return
+    }
+    let has_motion = for delta in deltas {
+        if delta.changed_pct >= 0.05 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_motion {
+        return
+    }
+    let required = config.stutter_frames.to_u64()
+    let count = deltas.len()
+    let i: u64 = 0u64
+    while i < count {
+        if deltas[i].changed_pct < 0.05 {
+            let start_idx = i
+            let frozen: u64 = 0u64
+            while i < count && deltas[i].changed_pct < 0.05 {
+                frozen += 1u64
+                i += 1u64
+            }
+            let identical = frozen + 1u64
+            if identical >= required {
+                let end_idx = start_idx + frozen
+                findings.push(SequenceFinding {
+                    rule: "stutter",
+                    message: "frames ${start_idx} to ${end_idx} are identical inside a moving sequence",
+                    frame_start: start_idx.to_u32(),
+                    frame_end: end_idx.to_u32(),
+                    measured: .Some(identical.to_f64()),
+                })
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
