@@ -1,0 +1,6 @@
+Package {
+    name: "bloodshot"
+    version: "0.1.0"
+    entry: "bloodshot.main"
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "color", source: .Blood }, Dep { name: "jsonrpc", source: .Blood }]
+}
