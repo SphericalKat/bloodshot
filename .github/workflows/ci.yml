@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-15
+            blood_asset: blood-0.0.22-macos-arm64.tar.gz
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            blood_asset: blood-0.0.22-linux-x86_64.tar.gz
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood 0.0.22
+        env:
+          BLOOD_ASSET: ${{ matrix.blood_asset }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/anomalyco/blood/releases/download/v0.0.22"
+          dir="$RUNNER_TEMP/blood"
+          mkdir -p "$dir"
+          curl -fsSL -o "$RUNNER_TEMP/$BLOOD_ASSET" "$base/$BLOOD_ASSET"
+          curl -fsSL -o "$RUNNER_TEMP/SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+          (
+            cd "$RUNNER_TEMP"
+            grep -F "  $BLOOD_ASSET" SHA256SUMS.txt > expected.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c expected.sha256
+            else
+              shasum -a 256 -c expected.sha256
+            fi
+          )
+          tar -xzf "$RUNNER_TEMP/$BLOOD_ASSET" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Typecheck
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Lint
+        run: blood lint types.blood io.blood diff.blood lint.blood sequence.blood annotate.blood mcp.blood main.blood
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          blood build bloodshot.main -o bloodshot
+          ./bloodshot --help

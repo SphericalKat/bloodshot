@@ -7,3 +7,9 @@
 *.o
 *.obj
 /bloodshot
+dist/
+*.tar.gz
+*.sha256
+tear/node_modules/
+tear/bun.lock
+.tear-failures/
