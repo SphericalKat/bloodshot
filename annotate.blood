@@ -1,0 +1,287 @@
+namespace bloodshot
+
+/// Builds the annotated diff heatmap as an `image.Image` (`max(expected.w, actual.w)` x `max(expected.h, actual.h)`):
+/// dimmed base image + subtle shading over `config.ignore_masks` + high-visibility Oklab-delta heat pixels
+/// + crisp bounding boxes around `result.dirty_regions`.
+pub fn render_diff_heatmap_image(
+    expected: view image.Image,
+    actual: view image.Image,
+    config: view DiffConfig,
+    result: view DiffResult,
+) -> image.Image fails { BloodshotError } {
+    validate_image(expected, "expected")?
+    validate_image(actual, "actual")?
+    let out_w = std.num.max<u32>(expected.w, actual.w)
+    let out_h = std.num.max<u32>(expected.h, actual.h)
+    let out_w64 = out_w.to_u64()
+    let out_h64 = out_h.to_u64()
+    let out = Vec.zeroed_u8(out_w64 * out_h64 * 4u64)
+    let epx = expected.pixels.view_of()
+    let apx = actual.pixels.view_of()
+    let ew = expected.w.to_u64()
+    let eh = expected.h.to_u64()
+    let aw = actual.w.to_u64()
+    let ah = actual.h.to_u64()
+    for y in 0..out_h64 {
+        for x in 0..out_w64 {
+            let at = (y * out_w64 + x) * 4u64
+            if x >= ew || y >= eh || x >= aw || y >= ah {
+                put_rgb(mut out, at, overhang_color())
+            } else {
+                let e_at = (y * ew + x) * 4u64
+                let er = epx[e_at]
+                let eg = epx[e_at + 1u64]
+                let eb = epx[e_at + 2u64]
+                let ea = epx[e_at + 3u64]
+                let base = dimmed_base(er, eg, eb)
+                if in_ignore_mask(config.ignore_masks, x.to_u32(), y.to_u32()) {
+                    put_rgb(mut out, at, mask_tint(base))
+                } else {
+                    let a_at = (y * aw + x) * 4u64
+                    let ar = apx[a_at]
+                    let ag = apx[a_at + 1u64]
+                    let ab = apx[a_at + 2u64]
+                    let aa = apx[a_at + 3u64]
+                    let any_differs = er != ar || eg != ag || eb != ab || ea != aa
+                    let max_channel_delta = std.num.max<u32>(
+                        std.num.max<u32>(abs_diff(er, ar), abs_diff(eg, ag)),
+                        std.num.max<u32>(abs_diff(eb, ab), abs_diff(ea, aa)),
+                    )
+                    let de = if any_differs {
+                        oklab_delta_e(rgba_to_oklab(er, eg, eb, ea), rgba_to_oklab(ar, ag, ab, aa))
+                    } else {
+                        0.0
+                    }
+                    let mismatched = (config.max_delta_e == 0.0 && any_differs) || (max_channel_delta > 1u32 && de > config.max_delta_e)
+                    if mismatched {
+                        put_rgb(mut out, at, heat_color(de))
+                    } else {
+                        let gray = base.to_u8()
+                        put_rgb(mut out, at, Rgb8 { r: gray, g: gray, b: gray })
+                    }
+                }
+            }
+        }
+    }
+    for dirty in result.dirty_regions {
+        draw_outline(mut out, out_w64, out_h64, dirty, 2u64, dirty_outline_color())
+    }
+    image.Image { w: out_w, h: out_h, pixels: out }
+}
+
+/// Encodes `render_diff_heatmap_image` as PNG bytes via `image.png_encode`.
+pub fn render_diff_heatmap(
+    expected: view image.Image,
+    actual: view image.Image,
+    config: view DiffConfig,
+    result: view DiffResult,
+) -> Vec<u8> fails { BloodshotError } {
+    let img = render_diff_heatmap_image(expected, actual, config, result)?
+    encode_png(img)?
+}
+
+/// Renders a horizontal 3-up PNG (`expected | actual | heatmap`) with width
+/// `expected.w + actual.w + heatmap.w` and height `max(expected.h, max(actual.h, heatmap.h))`.
+pub fn render_side_by_side(
+    expected: view image.Image,
+    actual: view image.Image,
+    heatmap: view image.Image,
+) -> Vec<u8> fails { BloodshotError } {
+    validate_image(expected, "expected")?
+    validate_image(actual, "actual")?
+    validate_image(heatmap, "heatmap")?
+    let out_w = expected.w.to_u64() + actual.w.to_u64() + heatmap.w.to_u64()
+    let out_h = std.num.max<u32>(expected.h, std.num.max<u32>(actual.h, heatmap.h))
+    let out = Vec.zeroed_u8(out_w * out_h.to_u64() * 4u64)
+    fill_canvas(mut out, out_w, out_h.to_u64(), canvas_background())
+    blit_image(mut out, out_w, expected, 0u64)
+    blit_image(mut out, out_w, actual, expected.w.to_u64())
+    blit_image(mut out, out_w, heatmap, expected.w.to_u64() + actual.w.to_u64())
+    encode_png(image.Image { w: out_w.to_u32(), h: out_h, pixels: out })?
+}
+
+/// Draws color-coded bounding boxes around `result.findings` (for findings with `rect: .Some(r)`)
+/// onto a copy of `img` and encodes as PNG bytes.
+pub fn render_lint_overlay(
+    img: view image.Image,
+    result: view LintResult,
+) -> Vec<u8> fails { BloodshotError } {
+    validate_image(img, "img")?
+    let out = img.pixels.clone()
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    for finding in result.findings {
+        if finding.rect is .Some(rect) {
+            draw_outline(mut out, w, h, rect, 2u64, finding_color(finding))
+        }
+    }
+    encode_png(image.Image { w: img.w, h: img.h, pixels: out })?
+}
+
+/// Extracts a padded crop around `rect` clamped to `[0, img.w) x [0, img.h)` as an `image.Image`.
+/// Fails with `BloodshotError.InvalidArg` if `img` is empty, `rect.w == 0 || rect.h == 0`, or the clamped
+/// intersection is empty.
+pub fn crop_rect_image(img: view image.Image, rect: Rect, pad: u32) -> image.Image fails { BloodshotError } {
+    validate_image(img, "img")?
+    if rect.w == 0u32 || rect.h == 0u32 {
+        fail BloodshotError.InvalidArg { message: "crop rect width and height must be positive" }
+    }
+    let pad64 = pad.to_u64()
+    let x0 = if rect.x > pad { rect.x - pad } else { 0u32 }
+    let y0 = if rect.y > pad { rect.y - pad } else { 0u32 }
+    let x1 = std.num.min<u64>(img.w.to_u64(), rect.x.to_u64() + rect.w.to_u64() + pad64)
+    let y1 = std.num.min<u64>(img.h.to_u64(), rect.y.to_u64() + rect.h.to_u64() + pad64)
+    if x0.to_u64() >= x1 || y0.to_u64() >= y1 {
+        fail BloodshotError.InvalidArg { message: "crop rect is outside the image" }
+    }
+    let out_w = (x1 - x0.to_u64()).to_u32()
+    let out_h = (y1 - y0.to_u64()).to_u32()
+    let row_bytes = out_w.to_u64() * 4u64
+    let out = Vec.with_capacity_u8(row_bytes * out_h.to_u64())
+    let src = img.pixels.view_of()
+    let stride = img.w.to_u64() * 4u64
+    for y in y0.to_u64()..y1 {
+        let at = y * stride + x0.to_u64() * 4u64
+        out.push_bytes(src[at..at + row_bytes])
+    }
+    image.Image { w: out_w, h: out_h, pixels: out }
+}
+
+/// Encodes `crop_rect_image(img, rect, pad)` as PNG bytes via `image.png_encode`.
+pub fn crop_rect(img: view image.Image, rect: Rect, pad: u32) -> Vec<u8> fails { BloodshotError } {
+    let cropped = crop_rect_image(img, rect, pad)?
+    encode_png(cropped)?
+}
+
+priv fn validate_image(img: view image.Image, name: str) fails { BloodshotError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail BloodshotError.InvalidArg { message: "$name must have positive width and height" }
+    }
+    let pixel_count = img.w.to_u64() * img.h.to_u64()
+    let got_len = img.pixels.len()
+    if got_len % 4u64 != 0u64 || got_len / 4u64 != pixel_count {
+        fail BloodshotError.InvalidArg { message: "$name pixel buffer does not match its dimensions" }
+    }
+}
+
+priv fn encode_png(img: image.Image) -> Vec<u8> fails { BloodshotError } {
+    try { image.png_encode(img)? } catch { e => fail BloodshotError.Encode { message: image_error_text(e) } }
+}
+
+priv fn image_error_text(err: image.Error) -> str {
+    match err {
+        .Malformed => "malformed RGBA pixel data",
+        .Unsupported => "image format is not supported",
+        .PixelLimit { w, h } => "image is too large ($w x $h pixels)",
+    }
+}
+
+priv fn overhang_color() -> Rgb8 {
+    Rgb8 { r: 230u8, g: 30u8, b: 180u8 }
+}
+
+priv fn dirty_outline_color() -> Rgb8 {
+    Rgb8 { r: 0u8, g: 230u8, b: 255u8 }
+}
+
+priv fn canvas_background() -> Rgb8 {
+    Rgb8 { r: 24u8, g: 24u8, b: 28u8 }
+}
+
+priv fn dimmed_base(r: u8, g: u8, b: u8) -> u32 {
+    let luma = 77u32 * r.to_u32() + 150u32 * g.to_u32() + 29u32 * b.to_u32()
+    let base = 32u32 + ((luma >> 8u32) * 96u32) / 255u32
+    base
+}
+
+priv fn mask_tint(base: u32) -> Rgb8 {
+    Rgb8 {
+        r: ((base * 65u32 + 70u32 * 35u32) / 100u32).to_u8(),
+        g: ((base * 65u32 + 130u32 * 35u32) / 100u32).to_u8(),
+        b: ((base * 65u32 + 200u32 * 35u32) / 100u32).to_u8(),
+    }
+}
+
+priv fn heat_color(de: f64) -> Rgb8 {
+    if de <= 0.10 {
+        return Rgb8 { r: 255u8, g: 180u8, b: 0u8 }
+    }
+    if de >= 0.30 {
+        return Rgb8 { r: 255u8, g: 32u8, b: 64u8 }
+    }
+    let t = (de - 0.10) / 0.20
+    Rgb8 {
+        r: 255u8,
+        g: (180.0 - 148.0 * t).to_u8(),
+        b: (64.0 * t).to_u8(),
+    }
+}
+
+priv fn abs_diff(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+priv fn in_ignore_mask(masks: [Rect], px: u32, py: u32) -> bool {
+    for r in masks {
+        if r.contains(px, py) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn put_rgb(mut dst: Vec<u8>, at: u64, c: Rgb8) {
+    let word = c.r.to_u32() | (c.g.to_u32() << 8u32) | (c.b.to_u32() << 16u32) | (255u32 << 24u32)
+    std.Vec.put_u32_le(mut dst, at, word)
+}
+
+priv fn draw_outline(mut dst: Vec<u8>, canvas_w: u64, canvas_h: u64, rect: Rect, thickness: u64, color: Rgb8) {
+    let x0 = rect.x.to_u64()
+    let y0 = rect.y.to_u64()
+    let x1 = std.num.min<u64>(canvas_w, x0 + rect.w.to_u64())
+    let y1 = std.num.min<u64>(canvas_h, y0 + rect.h.to_u64())
+    if x0 >= x1 || y0 >= y1 {
+        return
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let on_edge = x - x0 < thickness || x1 - 1u64 - x < thickness || y - y0 < thickness || y1 - 1u64 - y < thickness
+            if on_edge {
+                put_rgb(mut dst, (y * canvas_w + x) * 4u64, color)
+            }
+        }
+    }
+}
+
+priv fn fill_canvas(mut dst: Vec<u8>, w: u64, h: u64, color: Rgb8) {
+    for y in 0..h {
+        for x in 0..w {
+            put_rgb(mut dst, (y * w + x) * 4u64, color)
+        }
+    }
+}
+
+priv fn blit_image(mut dst: Vec<u8>, dst_w: u64, src: view image.Image, origin_x: u64) {
+    let sw = src.w.to_u64()
+    let sh = src.h.to_u64()
+    let src_px = src.pixels.view_of()
+    let row_bytes = sw * 4u64
+    for y in 0..sh {
+        let src_at = y * row_bytes
+        let dst_at = (y * dst_w + origin_x) * 4u64
+        std.Vec.copy_from_slice(mut dst, dst_at, src_px, src_at, row_bytes)
+    }
+}
+
+priv fn finding_color(finding: view LintFinding) -> Rgb8 {
+    if finding.severity is .Error || finding.rule == "low-contrast" {
+        return Rgb8 { r: 235u8, g: 45u8, b: 65u8 }
+    }
+    if finding.rule == "edge-clipping" {
+        return Rgb8 { r: 245u8, g: 165u8, b: 20u8 }
+    }
+    if finding.rule == "alignment" {
+        return Rgb8 { r: 0u8, g: 200u8, b: 255u8 }
+    }
+    Rgb8 { r: 210u8, g: 50u8, b: 210u8 }
+}

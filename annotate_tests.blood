@@ -1,0 +1,258 @@
+namespace bloodshot
+
+test "render_diff_heatmap colors changes, dims background, tints masks, and outlines dirty regions" {
+    let expected = annotate_solid_image(16u32, 16u32, 100u8, 100u8, 100u8)
+    let actual = annotate_solid_image(16u32, 16u32, 100u8, 100u8, 100u8)
+    annotate_paint_rect(mut actual, Rect { x: 2, y: 2, w: 8, h: 8 }, 255u8, 255u8, 255u8)
+    annotate_paint_rect(mut actual, Rect { x: 11, y: 3, w: 3, h: 3 }, 255u8, 255u8, 255u8)
+    let config = DiffConfig {
+        max_delta_e: 0.02,
+        ignore_masks: [Rect { x: 10, y: 2, w: 5, h: 5 }],
+    }
+    let result = DiffResult {
+        passed: false,
+        expected_w: 16,
+        expected_h: 16,
+        actual_w: 16,
+        actual_h: 16,
+        total_pixels: 256,
+        compared_pixels: 231,
+        masked_pixels: 25,
+        mismatched_pixels: 64,
+        mismatch_pct: 27.7,
+        mean_delta_e: 0.1,
+        max_delta_e: 0.6,
+        dirty_regions: [Rect { x: 2, y: 2, w: 8, h: 8 }],
+    }
+    let png = render_diff_heatmap(expected, actual, config, result)?
+    let img = decode_image_bytes(png, "heatmap")?
+    assert img.w == 16u32 && img.h == 16u32
+
+    let hr = annotate_channel(img, 5, 5, 0)
+    let hb = annotate_channel(img, 5, 5, 2)
+    let ha = annotate_channel(img, 5, 5, 3)
+    assert hr > 200u8 && hr > hb && ha == 255u8
+
+    let br = annotate_channel(img, 14, 14, 0)
+    let bg = annotate_channel(img, 14, 14, 1)
+    let bb = annotate_channel(img, 14, 14, 2)
+    assert br == bg && bg == bb && br < 120u8
+
+    let mr = annotate_channel(img, 12, 4, 0)
+    let mb = annotate_channel(img, 12, 4, 2)
+    assert mb > mr
+
+    assert annotate_pixel_rgba(img, 2, 2) == annotate_rgba_word(0u8, 230u8, 255u8, 255u8)
+}
+
+test "render_diff_heatmap handles dimension mismatch with overhang pixels" {
+    let expected = annotate_solid_image(20u32, 20u32, 90u8, 90u8, 90u8)
+    let actual = annotate_solid_image(30u32, 24u32, 90u8, 90u8, 90u8)
+    annotate_paint_rect(mut actual, Rect { x: 2, y: 2, w: 4, h: 4 }, 250u8, 250u8, 250u8)
+    let config = DiffConfig.default()
+    let result = DiffResult {
+        passed: false,
+        dimension_mismatch: true,
+        expected_w: 20,
+        expected_h: 20,
+        actual_w: 30,
+        actual_h: 24,
+        total_pixels: 720,
+        compared_pixels: 400,
+        masked_pixels: 0,
+        mismatched_pixels: 16,
+        mismatch_pct: 4.0,
+        mean_delta_e: 0.01,
+        max_delta_e: 0.5,
+    }
+    let png = render_diff_heatmap(expected, actual, config, result)?
+    let img = decode_image_bytes(png, "mismatch")?
+    assert img.w == 30u32 && img.h == 24u32
+    assert annotate_pixel_rgba(img, 25, 22) == annotate_rgba_word(230u8, 30u8, 180u8, 255u8)
+    assert annotate_pixel_rgba(img, 5, 22) == annotate_rgba_word(230u8, 30u8, 180u8, 255u8)
+    assert annotate_pixel_rgba(img, 25, 5) == annotate_rgba_word(230u8, 30u8, 180u8, 255u8)
+    let hr = annotate_channel(img, 3, 3, 0)
+    let hb = annotate_channel(img, 3, 3, 2)
+    assert hr > 200u8 && hr > hb
+    let gr = annotate_channel(img, 15, 15, 0)
+    let gg = annotate_channel(img, 15, 15, 1)
+    let gb = annotate_channel(img, 15, 15, 2)
+    assert gr == gg && gg == gb
+}
+
+test "render_side_by_side lays out expected, actual, and heatmap panes horizontally" {
+    let expected = annotate_solid_image(4u32, 3u32, 200u8, 10u8, 10u8)
+    let actual = annotate_solid_image(5u32, 2u32, 10u8, 200u8, 10u8)
+    let heatmap = annotate_solid_image(3u32, 4u32, 10u8, 10u8, 200u8)
+    let png = render_side_by_side(expected, actual, heatmap)?
+    let img = decode_image_bytes(png, "side-by-side")?
+    assert img.w == 12u32 && img.h == 4u32
+    assert annotate_pixel_rgba(img, 1, 1) == annotate_rgba_word(200u8, 10u8, 10u8, 255u8)
+    assert annotate_pixel_rgba(img, 4, 1) == annotate_rgba_word(10u8, 200u8, 10u8, 255u8)
+    assert annotate_pixel_rgba(img, 8, 1) == annotate_rgba_word(10u8, 200u8, 10u8, 255u8)
+    assert annotate_pixel_rgba(img, 9, 1) == annotate_rgba_word(10u8, 10u8, 200u8, 255u8)
+    assert annotate_pixel_rgba(img, 10, 2) == annotate_rgba_word(10u8, 10u8, 200u8, 255u8)
+    assert annotate_pixel_rgba(img, 0, 3) == annotate_rgba_word(24u8, 24u8, 28u8, 255u8)
+    assert annotate_pixel_rgba(img, 4, 2) == annotate_rgba_word(24u8, 24u8, 28u8, 255u8)
+}
+
+test "render_lint_overlay draws color-coded finding borders and keeps interiors untouched" {
+    let white = annotate_solid_image(24u32, 24u32, 255u8, 255u8, 255u8)
+    let findings: Vec<LintFinding> = [
+        LintFinding {
+            rule: "alignment",
+            severity: Severity.Warning,
+            message: "controls are misaligned",
+            rect: .Some(Rect { x: 5, y: 5, w: 12, h: 12 }),
+        },
+        LintFinding {
+            rule: "blank-screen",
+            severity: Severity.Error,
+            message: "screen has no content",
+            rect: .Some(Rect { x: 1, y: 1, w: 2, h: 2 }),
+        },
+        LintFinding {
+            rule: "edge-clipping",
+            severity: Severity.Warning,
+            message: "content touches the edge",
+            rect: .Some(Rect { x: 19, y: 19, w: 4, h: 4 }),
+        },
+        LintFinding {
+            rule: "low-contrast",
+            severity: Severity.Warning,
+            message: "text contrast is low",
+            rect: .Some(Rect { x: 21, y: 1, w: 2, h: 2 }),
+        },
+        LintFinding {
+            rule: "theme-palette",
+            severity: Severity.Warning,
+            message: "background differs from the theme",
+            rect: .None,
+        },
+    ]
+    let result = LintResult { passed: false, width: 24, height: 24, findings: findings }
+    let png = render_lint_overlay(white, result)?
+    let img = decode_image_bytes(png, "lint-overlay")?
+    assert img.w == 24u32 && img.h == 24u32
+    assert annotate_pixel_rgba(img, 5, 5) == annotate_rgba_word(0u8, 200u8, 255u8, 255u8)
+    assert annotate_pixel_rgba(img, 16, 16) == annotate_rgba_word(0u8, 200u8, 255u8, 255u8)
+    assert annotate_pixel_rgba(img, 10, 10) == annotate_rgba_word(255u8, 255u8, 255u8, 255u8)
+    assert annotate_pixel_rgba(img, 1, 1) == annotate_rgba_word(235u8, 45u8, 65u8, 255u8)
+    assert annotate_pixel_rgba(img, 19, 19) == annotate_rgba_word(245u8, 165u8, 20u8, 255u8)
+    assert annotate_pixel_rgba(img, 21, 1) == annotate_rgba_word(235u8, 45u8, 65u8, 255u8)
+    assert annotate_pixel_rgba(img, 0, 0) == annotate_rgba_word(255u8, 255u8, 255u8, 255u8)
+}
+
+test "crop_rect extracts padded crops, clamps at image edges, and rejects empty intersections" {
+    let src = annotate_gradient_image(12u32, 10u32)
+    let interior = decode_image_bytes(crop_rect(src, Rect { x: 4, y: 3, w: 4, h: 3 }, 2u32)?, "crop")?
+    assert interior.w == 8u32 && interior.h == 7u32
+    assert annotate_pixel_rgba(interior, 0, 0) == annotate_rgba_word(20u8, 10u8, 15u8, 255u8)
+    assert annotate_pixel_rgba(interior, 3, 2) == annotate_rgba_word(50u8, 30u8, 40u8, 255u8)
+    assert annotate_pixel_rgba(interior, 7, 6) == annotate_rgba_word(90u8, 70u8, 80u8, 255u8)
+
+    let wide_pad = decode_image_bytes(crop_rect(src, Rect { x: 1, y: 1, w: 3, h: 3 }, 10u32)?, "crop")?
+    assert wide_pad.w == 12u32 && wide_pad.h == 10u32
+    assert annotate_pixel_rgba(wide_pad, 0, 0) == annotate_rgba_word(0u8, 0u8, 0u8, 255u8)
+    assert annotate_pixel_rgba(wide_pad, 11, 9) == annotate_rgba_word(110u8, 90u8, 100u8, 255u8)
+
+    let edge = decode_image_bytes(crop_rect(src, Rect { x: 9, y: 7, w: 3, h: 3 }, 1u32)?, "crop")?
+    assert edge.w == 4u32 && edge.h == 4u32
+    assert annotate_pixel_rgba(edge, 0, 0) == annotate_rgba_word(80u8, 60u8, 70u8, 255u8)
+    assert annotate_pixel_rgba(edge, 3, 3) == annotate_rgba_word(110u8, 90u8, 100u8, 255u8)
+
+    let partial = decode_image_bytes(crop_rect(src, Rect { x: 10, y: 8, w: 5, h: 5 }, 0u32)?, "crop")?
+    assert partial.w == 2u32 && partial.h == 2u32
+    assert annotate_pixel_rgba(partial, 0, 0) == annotate_rgba_word(100u8, 80u8, 90u8, 255u8)
+
+    assert (try crop_rect_image(src, Rect { x: 20, y: 20, w: 4, h: 4 }, 0u32)) is .Err(.InvalidArg { .. })
+    assert (try crop_rect(src, Rect { x: 12, y: 0, w: 1, h: 1 }, 0u32)) is .Err(.InvalidArg { .. })
+    assert (try crop_rect_image(src, Rect { x: 1, y: 1, w: 0, h: 4 }, 0u32)) is .Err(.InvalidArg { .. })
+    assert (try crop_rect_image(src, Rect { x: 1, y: 1, w: 4, h: 0 }, 0u32)) is .Err(.InvalidArg { .. })
+}
+
+test "renderers reject empty images and malformed pixel buffers" {
+    let empty = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    let good = annotate_solid_image(4u32, 4u32, 10u8, 20u8, 30u8)
+    let malformed = image.Image { w: 4u32, h: 4u32, pixels: [0u8, 0u8, 0u8, 255u8] }
+    let config = DiffConfig.default()
+    let result = DiffResult {
+        passed: true,
+        expected_w: 4,
+        expected_h: 4,
+        actual_w: 4,
+        actual_h: 4,
+        total_pixels: 16,
+        compared_pixels: 16,
+        masked_pixels: 0,
+        mismatched_pixels: 0,
+        mismatch_pct: 0.0,
+        mean_delta_e: 0.0,
+        max_delta_e: 0.0,
+    }
+    assert (try render_diff_heatmap_image(empty, good, config, result)) is .Err(.InvalidArg { .. })
+    assert (try render_diff_heatmap(good, empty, config, result)) is .Err(.InvalidArg { .. })
+    assert (try render_diff_heatmap(malformed, good, config, result)) is .Err(.InvalidArg { .. })
+    let lint = LintResult { passed: true, width: 0, height: 0, findings: [] }
+    assert (try render_lint_overlay(empty, lint)) is .Err(.InvalidArg { .. })
+    assert (try render_lint_overlay(malformed, lint)) is .Err(.InvalidArg { .. })
+    assert (try render_side_by_side(good, good, empty)) is .Err(.InvalidArg { .. })
+    assert (try render_side_by_side(good, malformed, good)) is .Err(.InvalidArg { .. })
+    assert (try crop_rect_image(empty, Rect { x: 0, y: 0, w: 1, h: 1 }, 0u32)) is .Err(.InvalidArg { .. })
+    assert (try crop_rect(malformed, Rect { x: 0, y: 0, w: 1, h: 1 }, 0u32)) is .Err(.InvalidArg { .. })
+}
+
+priv fn annotate_solid_image(w: u32, h: u32, r: u8, g: u8, b: u8) -> image.Image {
+    let count = w.to_u64() * h.to_u64()
+    let out = Vec.with_capacity_u8(count * 4u64)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(255u8)
+        i += 1u64
+    }
+    image.Image { w, h, pixels: out }
+}
+
+priv fn annotate_gradient_image(w: u32, h: u32) -> image.Image {
+    let out = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            out.push_byte((x * 10u64).to_u8())
+            out.push_byte((y * 10u64).to_u8())
+            out.push_byte(((x + y) * 5u64).to_u8())
+            out.push_byte(255u8)
+        }
+    }
+    image.Image { w, h, pixels: out }
+}
+
+priv fn annotate_paint_rect(mut img: image.Image, rect: Rect, r: u8, g: u8, b: u8) {
+    let px = img.pixels.view_of_mut()
+    let w = img.w.to_u64()
+    for y in rect.y.to_u64()..rect.y.to_u64() + rect.h.to_u64() {
+        for x in rect.x.to_u64()..rect.x.to_u64() + rect.w.to_u64() {
+            let at = (y * w + x) * 4u64
+            px[at] = r
+            px[at + 1u64] = g
+            px[at + 2u64] = b
+            px[at + 3u64] = 255u8
+        }
+    }
+}
+
+priv fn annotate_channel(img: image.Image, x: u32, y: u32, channel: u64) -> u8 {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    img.pixels.view_of()[at + channel]
+}
+
+priv fn annotate_rgba_word(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+priv fn annotate_pixel_rgba(img: image.Image, x: u32, y: u32) -> u32 {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    std.bytes.load_u32_le(img.pixels.view_of(), at)
+}
