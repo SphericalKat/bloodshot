@@ -1,0 +1,360 @@
+namespace bloodshot
+
+test "JSON round-trips diff, lint, and sequence types" {
+    let cfg = DiffConfig {
+        max_delta_e: 0.05,
+        max_mismatch_pct: 0.5,
+        ignore_masks: [Rect { x: 1, y: 2, w: 3, h: 4 }],
+        max_shift: 8,
+        max_dirty_regions: 4,
+        cluster_gap: 2,
+    }
+    let cfg_back: DiffConfig = std.json.decode<DiffConfig>(std.json.encode(cfg))?
+    assert cfg_back == cfg
+
+    let result = DiffResult {
+        passed: false,
+        dimension_mismatch: false,
+        expected_w: 100,
+        expected_h: 80,
+        actual_w: 100,
+        actual_h: 80,
+        total_pixels: 8000,
+        compared_pixels: 7500,
+        masked_pixels: 500,
+        mismatched_pixels: 120,
+        mismatch_pct: 1.6,
+        mean_delta_e: 0.004,
+        max_delta_e: 0.25,
+        overall_dirty: .Some(Rect { x: 10, y: 20, w: 30, h: 40 }),
+        dirty_regions: [Rect { x: 10, y: 20, w: 30, h: 40 }, Rect { x: 60, y: 5, w: 8, h: 8 }],
+        shift: .Some(ShiftEstimate { dx: 3, dy: -2, confidence: 0.85 }),
+        summary: "120 pixels differ",
+    }
+    let result_back: DiffResult = std.json.decode<DiffResult>(std.json.encode(result))?
+    assert result_back == result
+
+    let finding = LintFinding {
+        rule: "low-contrast",
+        severity: Severity.Warning,
+        message: "text contrast is 2.1",
+        rect: .Some(Rect { x: 4, y: 4, w: 16, h: 8 }),
+        measured: .Some(2.1),
+        threshold: .Some(4.5),
+    }
+    let lint = LintResult { passed: false, width: 64, height: 32, findings: [finding] }
+    let lint_back: LintResult = std.json.decode<LintResult>(std.json.encode(lint))?
+    assert lint_back == lint
+
+    let delta = FrameDelta {
+        from_frame: 0,
+        to_frame: 1,
+        changed_pct: 12.5,
+        mean_delta_e: 0.03,
+        max_delta_e: 0.4,
+        mean_luminance: 0.5,
+        dirty_rect: .Some(Rect { x: 0, y: 0, w: 8, h: 8 }),
+    }
+    let seq_finding = SequenceFinding {
+        rule: "flicker",
+        message: "frame 2 flashes",
+        frame_start: 1,
+        frame_end: 2,
+        measured: .Some(0.4),
+    }
+    let seq = SequenceResult {
+        passed: false,
+        frame_count: 4,
+        width: 32,
+        height: 32,
+        deltas: [delta],
+        findings: [seq_finding],
+    }
+    let seq_back: SequenceResult = std.json.decode<SequenceResult>(std.json.encode(seq))?
+    assert seq_back == seq
+}
+
+test "rect geometry uses half-open bounds and merges nearby rects" {
+    let r = Rect { x: 10, y: 20, w: 30, h: 40 }
+    assert r.area() == 1200u64
+    assert r.contains(10, 20)
+    assert r.contains(39, 59)
+    assert !r.contains(40, 59)
+    assert !r.contains(10, 60)
+    let a = Rect { x: 10, y: 10, w: 4, h: 4 }
+    let b = Rect { x: 30, y: 20, w: 5, h: 6 }
+    assert Rect.union(a, b) == Rect { x: 10, y: 10, w: 25, h: 16 }
+    let c = Rect { x: 16, y: 10, w: 2, h: 2 }
+    assert !a.intersects_or_touches(c, 0)
+    assert a.intersects_or_touches(c, 2)
+    assert a.intersects_or_touches(Rect { x: 14, y: 10, w: 2, h: 2 }, 0)
+}
+
+test "rect and mask parsing accepts valid input and rejects invalid input" {
+    assert parse_rect("10,20,30,40")? == Rect { x: 10, y: 20, w: 30, h: 40 }
+    assert parse_rect(" 1 , 2 , 3 , 4 ")? == Rect { x: 1, y: 2, w: 3, h: 4 }
+    let mask = parse_mask("1,2,3,4:clock")?
+    assert mask == Mask { rect: Rect { x: 1, y: 2, w: 3, h: 4 }, label: .Some("clock") }
+    assert parse_mask("1,2,3,4")? == Mask.from_rect(Rect { x: 1, y: 2, w: 3, h: 4 })
+    assert (try parse_rect("1,2,0,4")) is .Err(.InvalidArg { .. })
+    assert (try parse_rect("1,2,4,0")) is .Err(.InvalidArg { .. })
+    assert (try parse_rect("-1,2,3,4")) is .Err(.InvalidArg { .. })
+    assert (try parse_rect("1,2,3")) is .Err(.InvalidArg { .. })
+    assert (try parse_rect("1,2,3,x")) is .Err(.InvalidArg { .. })
+    assert (try parse_mask("1,2,0,4:clock")) is .Err(.InvalidArg { .. })
+}
+
+test "hex color and theme parsing accepts valid input and rejects invalid input" {
+    assert parse_hex_rgb("#1a2b3c")? == Rgb8 { r: 0x1a, g: 0x2b, b: 0x3c }
+    assert parse_hex_rgb("#fff")? == Rgb8 { r: 255, g: 255, b: 255 }
+    assert parse_hex_rgb("1A2B3C")? == Rgb8 { r: 0x1a, g: 0x2b, b: 0x3c }
+    assert parse_hex_rgb("F0A")? == Rgb8 { r: 255, g: 0, b: 170 }
+    assert (try parse_hex_rgb("#12")) is .Err(.InvalidArg { .. })
+    assert (try parse_hex_rgb("#ggg")) is .Err(.InvalidArg { .. })
+    assert (try parse_hex_rgb("#1234")) is .Err(.InvalidArg { .. })
+    assert (try parse_hex_rgb("#11223344")) is .Err(.InvalidArg { .. })
+    assert (try parse_hex_rgb("11223344")) is .Err(.InvalidArg { .. })
+    assert parse_theme_kind("dark")? == ThemeKind.Dark
+    assert parse_theme_kind("LIGHT")? == ThemeKind.Light
+    assert parse_theme_kind(" Light ")? == ThemeKind.Light
+    assert (try parse_theme_kind("blue")) is .Err(.InvalidArg { .. })
+    assert (try parse_theme_kind("")) is .Err(.InvalidArg { .. })
+}
+
+test "Oklab, luminance, and WCAG contrast math meet perceptual contracts" {
+    let black = srgb_to_oklab(0, 0, 0)
+    assert black.l == 0.0
+    assert black.a == 0.0
+    assert black.b == 0.0
+    let white = srgb_to_oklab(255, 255, 255)
+    assert white.l > 0.9999 && white.l < 1.0001
+    assert white.a > -0.0001 && white.a < 0.0001
+    assert white.b > -0.0001 && white.b < 0.0001
+    let bw = oklab_delta_e(black, white)
+    assert bw > 0.999 && bw < 1.001
+    let subtle = oklab_delta_e(srgb_to_oklab(128, 128, 128), srgb_to_oklab(129, 129, 129))
+    assert subtle > 0.0 && subtle < 0.01
+    let hues = oklab_delta_e(srgb_to_oklab(255, 0, 0), srgb_to_oklab(0, 0, 255))
+    assert hues > 0.1
+    let clear = rgba_to_oklab(0, 0, 0, 0)
+    assert oklab_delta_e(clear, white) < 0.000001
+    assert oklab_delta_e(rgba_to_oklab(255, 0, 0, 255), srgb_to_oklab(255, 0, 0)) < 0.000000001
+
+    assert relative_luminance(0, 0, 0) == 0.0
+    let lum_white = relative_luminance(255, 255, 255)
+    assert lum_white > 0.9999 && lum_white < 1.0001
+    let lum64 = relative_luminance(64, 64, 64)
+    let lum128 = relative_luminance(128, 128, 128)
+    let lum192 = relative_luminance(192, 192, 192)
+    assert lum64 > 0.0 && lum64 < lum128 && lum128 < lum192 && lum192 < lum_white
+    assert relative_luminance(0, 255, 0) > relative_luminance(255, 0, 0)
+    assert relative_luminance(255, 0, 0) > relative_luminance(0, 0, 255)
+    assert rgba_relative_luminance(0, 0, 0, 0) > 0.9999
+    assert rgba_relative_luminance(0, 0, 0, 255) == 0.0
+    let semi = rgba_relative_luminance(0, 0, 0, 128)
+    assert semi > 0.0 && semi < 1.0
+
+    let bw_ratio = wcag_contrast_ratio(0.0, 1.0)
+    assert bw_ratio > 20.999 && bw_ratio < 21.001
+    assert wcag_contrast_ratio(0.5, 0.5) == 1.0
+    let white_rgb = Rgb8 { r: 255, g: 255, b: 255 }
+    let ink = Rgb8 { r: 0x1a, g: 0x1a, b: 0x1a }
+    assert contrast_ratio_rgb(ink, white_rgb) >= 4.5
+    assert contrast_ratio_rgb(white_rgb, white_rgb) == 1.0
+    assert contrast_ratio_rgb(Rgb8 { r: 0, g: 0, b: 0 }, white_rgb) > 20.999
+}
+
+test "PNG round-trip and save_bytes create nested parent directories" {
+    provide { std.sys.MemFs } {
+        let img = image.Image {
+            w: 2u32,
+            h: 2u32,
+            pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128],
+        }
+        let png = image.png_encode(img)?
+        save_bytes("/nested/dir/out.png", png)?
+        let loaded = load_image("/nested/dir/out.png")?
+        assert loaded.w == 2u32
+        assert loaded.h == 2u32
+        assert loaded.pixels == img.pixels
+        let other = image.Image { w: 1u32, h: 1u32, pixels: [10, 20, 30, 255] }
+        let png2 = image.png_encode(other)?
+        save_bytes("/nested/dir/other.png", png2)?
+        let paths: Vec<str> = ["/nested/dir/out.png", "/nested/dir/other.png"]
+        let seq = load_sequence_frames(paths)?
+        assert seq.len() == 2u64
+        assert seq[1].w == 1u32 && seq[1].h == 1u32
+    }
+}
+
+test "three-frame animated GIF composites frames across disposal and transparency" {
+    let gif = build_animation_gif()
+    let frames = decode_gif_frames_bytes(gif, "anim.gif")?
+    assert frames.len() == 3u64
+    assert frames[0].w == 4u32 && frames[0].h == 4u32
+    assert frames[0].pixels.len() == 64u64
+    assert pixel_rgba(frames[0], 0, 0) == rgba_word(255, 0, 0, 255)
+    assert pixel_rgba(frames[0], 2, 0) == 0u32
+    assert pixel_rgba(frames[1], 0, 0) == rgba_word(255, 0, 0, 255)
+    assert pixel_rgba(frames[1], 1, 1) == rgba_word(0, 255, 0, 255)
+    assert pixel_rgba(frames[1], 2, 2) == rgba_word(0, 255, 0, 255)
+    assert pixel_rgba(frames[2], 0, 0) == rgba_word(255, 0, 0, 255)
+    assert pixel_rgba(frames[2], 1, 1) == 0u32
+    assert pixel_rgba(frames[2], 2, 1) == 0u32
+    assert pixel_rgba(frames[2], 0, 2) == 0u32
+    assert pixel_rgba(frames[2], 1, 2) == rgba_word(0, 0, 255, 255)
+    assert pixel_rgba(frames[2], 0, 3) == rgba_word(0, 0, 255, 255)
+    assert pixel_rgba(frames[2], 1, 3) == rgba_word(0, 0, 255, 255)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/anim.gif", gif)?
+        let loaded = load_gif_frames("/anim.gif")?
+        assert loaded.len() == 3u64
+        assert pixel_rgba(loaded[2], 1, 2) == rgba_word(0, 0, 255, 255)
+        let paths: Vec<str> = ["/anim.gif"]
+        let seq = load_sequence_frames(paths)?
+        assert seq.len() == 3u64
+        assert pixel_rgba(seq[2], 1, 1) == 0u32
+    }
+}
+
+test "GIF Previous disposal restores the region before the next frame" {
+    let gif = build_previous_disposal_gif()
+    let frames = decode_gif_frames_bytes(gif, "previous.gif")?
+    assert frames.len() == 3u64
+    assert pixel_rgba(frames[0], 0, 0) == rgba_word(255, 0, 0, 255)
+    assert pixel_rgba(frames[1], 0, 0) == 0u32
+    assert pixel_rgba(frames[1], 1, 1) == rgba_word(0, 255, 0, 255)
+    assert pixel_rgba(frames[2], 0, 0) == rgba_word(0, 0, 255, 255)
+    assert pixel_rgba(frames[2], 1, 1) == rgba_word(0, 255, 0, 255)
+}
+
+test "IO and decode failures map to domain errors" {
+    assert (try decode_image_bytes(b"not an image", "bad")) is .Err(.Decode { .. })
+    assert (try decode_gif_frames_bytes(b"not a gif", "bad.gif")) is .Err(.Decode { .. })
+    provide { std.sys.MemFs } {
+        let empty: Vec<str> = []
+        assert (try load_sequence_frames(empty)) is .Err(.InvalidArg { .. })
+        assert (try load_image("/missing.png")) is .Err(.Io { .. })
+        assert (try load_gif_frames("/missing.gif")) is .Err(.Io { .. })
+    }
+}
+
+priv struct TestGifFrame {
+    left: u16,
+    top: u16,
+    w: u16,
+    h: u16,
+    disposal: u8,
+    transparent: i32,
+    indices: Vec<u8>,
+}
+
+priv fn build_animation_gif() -> Vec<u8> {
+    let palette: Vec<u8> = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let frames: Vec<TestGifFrame> = [
+        TestGifFrame { left: 0, top: 0, w: 2, h: 2, disposal: 1, transparent: -1, indices: [1, 1, 1, 1] },
+        TestGifFrame { left: 1, top: 1, w: 2, h: 2, disposal: 2, transparent: -1, indices: [2, 2, 2, 2] },
+        TestGifFrame { left: 0, top: 2, w: 2, h: 2, disposal: 1, transparent: 0, indices: [0, 3, 3, 3] },
+    ]
+    build_test_gif(4, 4, palette, frames)
+}
+
+priv fn build_previous_disposal_gif() -> Vec<u8> {
+    let palette: Vec<u8> = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let frames: Vec<TestGifFrame> = [
+        TestGifFrame { left: 0, top: 0, w: 2, h: 2, disposal: 3, transparent: -1, indices: [1, 1, 1, 1] },
+        TestGifFrame { left: 1, top: 1, w: 2, h: 2, disposal: 1, transparent: -1, indices: [2, 2, 2, 2] },
+        TestGifFrame { left: 0, top: 0, w: 1, h: 1, disposal: 1, transparent: -1, indices: [3] },
+    ]
+    build_test_gif(4, 4, palette, frames)
+}
+
+priv fn build_test_gif(w: u16, h: u16, palette: [u8], frames: [TestGifFrame]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_bytes(b"GIF89a")
+    out.push_u16_le(w)
+    out.push_u16_le(h)
+    out.push_byte(0x81u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_bytes(palette)
+    for f in frames {
+        let flags: u8 = ((f.disposal & 7u8) << 2u8) | (if f.transparent >= 0i32 { 1u8 } else { 0u8 })
+        out.push_byte(0x21u8)
+        out.push_byte(0xf9u8)
+        out.push_byte(4u8)
+        out.push_byte(flags)
+        out.push_u16_le(10u16)
+        out.push_byte(if f.transparent >= 0i32 { f.transparent.to_u8() } else { 0u8 })
+        out.push_byte(0u8)
+        out.push_byte(0x2cu8)
+        out.push_u16_le(f.left)
+        out.push_u16_le(f.top)
+        out.push_u16_le(f.w)
+        out.push_u16_le(f.h)
+        out.push_byte(0u8)
+        out.push_byte(2u8)
+        let lzw = lzw_literal_encode(f.indices, 2u8)
+        let pos: u64 = 0u64
+        while pos < lzw.len() {
+            let n = std.num.min<u64>(255u64, lzw.len() - pos)
+            out.push_byte(n.to_u8())
+            out.push_bytes(lzw.view_of()[pos..pos + n])
+            pos += n
+        }
+        out.push_byte(0u8)
+    }
+    out.push_byte(0x3bu8)
+    out.into_vec()
+}
+
+priv fn lzw_literal_encode(indices: [u8], min_code_size: u8) -> Vec<u8> {
+    let clear: u32 = 1u32 << min_code_size
+    let end: u32 = clear + 1u32
+    let next: u32 = end + 1u32
+    let width: u32 = min_code_size.to_u32() + 1u32
+    let limit: u32 = 1u32 << width
+    let has_prev: bool = false
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let acc: u64 = 0u64
+    let used: u32 = 0u32
+    lzw_emit(mut out, mut acc, mut used, clear, width)
+    for index in indices {
+        lzw_emit(mut out, mut acc, mut used, index.to_u32(), width)
+        if has_prev {
+            if next < 4096u32 {
+                next += 1u32
+                if next >= limit && width < 12u32 {
+                    width += 1u32
+                    limit <<= 1u32
+                }
+            }
+        } else {
+            has_prev = true
+        }
+    }
+    lzw_emit(mut out, mut acc, mut used, end, width)
+    if used > 0u32 {
+        out.push_byte((acc & 0xffu64).to_u8())
+    }
+    out.into_vec()
+}
+
+priv fn lzw_emit(mut out: std.bytes.Bytes, mut acc: u64, mut used: u32, code: u32, width: u32) {
+    acc |= code.to_u64() << used
+    used += width
+    while used >= 8u32 {
+        out.push_byte((acc & 0xffu64).to_u8())
+        acc >>= 8u32
+        used -= 8u32
+    }
+}
+
+priv fn rgba_word(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8u32) | (b.to_u32() << 16u32) | (a.to_u32() << 24u32)
+}
+
+priv fn pixel_rgba(img: image.Image, x: u32, y: u32) -> u32 {
+    let at = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    std.bytes.load_u32_le(img.pixels.view_of(), at)
+}

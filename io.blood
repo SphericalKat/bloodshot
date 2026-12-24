@@ -1,0 +1,573 @@
+namespace bloodshot
+
+/// Reads and decodes a single raster image (PNG, JPEG, WebP, GIF first frame, BMP, QOI, PPM) into straight RGBA8.
+pub fn load_image(path: str) -> image.Image needs { std.sys.Fs } fails { BloodshotError } {
+    let bytes = read_file_bytes(path)?
+    decode_image_bytes(bytes, path)?
+}
+
+/// Decodes raw image bytes into straight RGBA8 using `image.decode(bytes, image.Caps.default())`.
+pub fn decode_image_bytes(bytes: [u8], label: str) -> image.Image fails { BloodshotError } {
+    try { image.decode(bytes, image.Caps.default())? } catch { e => fail decode_error(label, e) }
+}
+
+/// Reads and decodes all composited RGBA8 animation frames from a GIF file.
+pub fn load_gif_frames(path: str) -> Vec<image.Image> needs { std.sys.Fs } fails { BloodshotError } {
+    let bytes = read_file_bytes(path)?
+    decode_gif_frames_bytes(bytes, path)?
+}
+
+/// Decodes all composited RGBA8 animation frames from raw GIF bytes.
+pub fn decode_gif_frames_bytes(bytes: [u8], label: str) -> Vec<image.Image> fails { BloodshotError } {
+    let caps = image.Caps.default()
+    let reader = try { image.gif_open(bytes, caps)? } catch { e => fail decode_error(label, e) }
+    let frame_count: u64 = 0u64
+    while true {
+        let next = try { image.gif_next(bytes, mut reader)? } catch { e => fail decode_error(label, e) }
+        if next is .None { break }
+        frame_count += 1u64
+    }
+    if frame_count == 0u64 {
+        fail BloodshotError.Decode { path: label.clone(), message: "GIF contains no frames" }
+    }
+    if bytes.len() < 13u64 {
+        fail gif_malformed(label)
+    }
+    let header = parse_gif_header(bytes, label)?
+    let canvas_bytes = header.w.to_u64() * header.h.to_u64() * 4u64
+    let canvas = Vec.zeroed_u8(canvas_bytes)
+    let at: u64 = 13u64 + header.gct_len
+    let control = GifControl { flags: 0u8, transparent: -1i32 }
+    let disposal = image.GifDisposal.Unspecified
+    let active_disposal = image.GifDisposal.Keep
+    let pending = GifPending.Keep
+    let frame_index: u64 = 0u64
+    let frames: Vec<image.Image> = []
+    while at < bytes.len() {
+        let introducer = bytes[at]
+        at += 1u64
+        if introducer == 0x3bu8 { break }
+        if introducer == 0x21u8 {
+            if at >= bytes.len() { fail gif_malformed(label) }
+            let ext_label = bytes[at]
+            at += 1u64
+            if ext_label == 0xf9u8 {
+                if at + 6u64 > bytes.len() { fail gif_malformed(label) }
+                if bytes[at] != 4u8 || bytes[at + 5u64] != 0u8 { fail gif_malformed(label) }
+                control.flags = bytes[at + 1u64]
+                disposal = gif_disposal_from_flags(control.flags)
+                control.transparent = if control.flags & 1u8 != 0u8 { bytes[at + 4u64].to_i32() } else { -1i32 }
+                at += 6u64
+            } else {
+                at = skip_gif_subblocks(bytes, at, label)?
+                if ext_label == 0x01u8 {
+                    control.flags = 0u8
+                    control.transparent = -1i32
+                    disposal = image.GifDisposal.Unspecified
+                }
+            }
+            continue
+        }
+        if introducer != 0x2cu8 { fail gif_malformed(label) }
+        let block = parse_gif_block(bytes, at, label)?
+        at = block.sub_end
+        let single = build_single_gif_bytes(bytes, header, block, control)
+        let patch = try { image.decode(single.view_of(), caps)? } catch { e => fail decode_error(label, e) }
+        match move pending {
+            .Keep => (),
+            .Clear { rect } => clear_canvas_rect(mut canvas, header.w, rect),
+            .Restore { rect, pixels } => restore_canvas_rect(mut canvas, header.w, rect, pixels),
+        }
+        pending = GifPending.Keep
+        if disposal != image.GifDisposal.Unspecified {
+            active_disposal = disposal
+        }
+        let x0 = std.num.min<u32>(block.left, header.w)
+        let y0 = std.num.min<u32>(block.top, header.h)
+        let rw = std.num.min<u32>(block.w, header.w - x0)
+        let rh = std.num.min<u32>(block.h, header.h - y0)
+        let rect = Rect { x: x0, y: y0, w: rw, h: rh }
+        match active_disposal {
+            .Previous => pending = GifPending.Restore { rect, pixels: copy_canvas_rect(canvas, header.w, rect) },
+            .Background => pending = GifPending.Clear { rect },
+            .Keep | .Unspecified => (),
+        }
+        composite_gif_patch(mut canvas, header.w, header.h, patch, block.left, block.top, frame_index == 0u64, control.transparent)
+        let frame = image.Image { w: header.w, h: header.h, pixels: canvas.clone() }
+        frames.push(move frame)
+        frame_index += 1u64
+        control.flags = 0u8
+        control.transparent = -1i32
+        disposal = image.GifDisposal.Unspecified
+    }
+    if frames.is_empty() {
+        fail BloodshotError.Decode { path: label.clone(), message: "GIF contains no frames" }
+    }
+    frames
+}
+
+/// Loads frames for sequence analysis:
+/// - Fails with `BloodshotError.InvalidArg` if `paths` is empty.
+/// - If `paths.len() == 1` and `image.inspect` identifies `.Gif`, returns the GIF frames.
+/// - Otherwise loads each file in order with `load_image`.
+pub fn load_sequence_frames(paths: [str]) -> Vec<image.Image> needs { std.sys.Fs } fails { BloodshotError } {
+    if paths.is_empty() {
+        fail BloodshotError.InvalidArg { message: "provide at least one frame path" }
+    }
+    let frames: Vec<image.Image> = []
+    if paths.len() == 1u64 {
+        let bytes = read_file_bytes(paths[0])?
+        if is_gif_bytes(bytes) {
+            return decode_gif_frames_bytes(bytes, paths[0])?
+        }
+        let img = decode_image_bytes(bytes, paths[0])?
+        frames.push(move img)
+        return frames
+    }
+    for path in paths {
+        let img = load_image(path)?
+        frames.push(move img)
+    }
+    frames
+}
+
+/// Writes raw bytes (such as encoded PNG bytes) to `path`, creating parent directories if needed.
+pub fn save_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { BloodshotError } {
+    let parent = std.path.parent(path) ?? "."
+    if !parent.is_empty() && parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail BloodshotError.Io { path: path.clone(), message: std.sys.IoKind.message(kind) }
+        }
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BloodshotError.Io { path: path.clone(), message: std.sys.IoKind.message(kind) }
+    }
+}
+
+/// Parses `"x,y,w,h"` (ASCII whitespace trimmed) into `Rect`. Fails with `BloodshotError.InvalidArg`
+/// if malformed or if `w == 0 || h == 0`.
+pub fn parse_rect(s: str) -> Rect fails { BloodshotError } {
+    let parts = s.trim().split(",")
+    if parts.len() != 4u64 {
+        fail BloodshotError.InvalidArg { message: "rect must be 'x,y,w,h'" }
+    }
+    let x = parse_rect_component(parts[0], "x")?
+    let y = parse_rect_component(parts[1], "y")?
+    let w = parse_rect_component(parts[2], "w")?
+    let h = parse_rect_component(parts[3], "h")?
+    if w == 0u32 || h == 0u32 {
+        fail BloodshotError.InvalidArg { message: "rect width and height must be positive" }
+    }
+    Rect { x, y, w, h }
+}
+
+/// Parses `"x,y,w,h"` or `"x,y,w,h:label"` into `Mask`.
+pub fn parse_mask(s: str) -> Mask fails { BloodshotError } {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if trimmed.byte(i) == ':' { break }
+        i += 1u64
+    }
+    if i == n {
+        let rect = parse_rect(trimmed)?
+        return Mask.from_rect(rect)
+    }
+    let rect = parse_rect(trimmed[0u64..i])?
+    let label_text = trimmed[i + 1u64..n].trim()
+    if label_text.is_empty() {
+        return Mask { rect, label: .None }
+    }
+    Mask { rect, label: .Some(label_text) }
+}
+
+/// Parses `"#RRGGBB"` or `"#RGB"` (or `"RRGGBB"` / `"RGB"` without leading `#`, ASCII case-insensitive)
+/// into `Rgb8` via `color.parse_hex`. Rejects alpha forms (`#RGBA` / `#RRGGBBAA`) and malformed strings
+/// with `BloodshotError.InvalidArg`.
+pub fn parse_hex_rgb(s: str) -> Rgb8 fails { BloodshotError } {
+    let has_hash = s.starts_with("#")
+    let digits = if has_hash { s.len() - 1u64 } else { s.len() }
+    if digits != 3u64 && digits != 6u64 {
+        fail BloodshotError.InvalidArg { message: "color must be #RGB or #RRGGBB" }
+    }
+    let packed: Option<u32> = if has_hash { color.parse_hex(s) } else { color.parse_hex("#$s") }
+    if packed is .Some(v) {
+        return Rgb8 {
+            r: ((v >> 24u32) & 255u32).to_u8(),
+            g: ((v >> 16u32) & 255u32).to_u8(),
+            b: ((v >> 8u32) & 255u32).to_u8(),
+        }
+    }
+    fail BloodshotError.InvalidArg { message: "color '$s' is not a valid hex value" }
+}
+
+/// Parses `"dark"` or `"light"` (ASCII case-insensitive, trimmed) into `ThemeKind`.
+pub fn parse_theme_kind(s: str) -> ThemeKind fails { BloodshotError } {
+    let t = s.trim()
+    if std.bytes.eq_ignore_ascii_case(t, 0u64, t.len(), "dark") {
+        return ThemeKind.Dark
+    }
+    if std.bytes.eq_ignore_ascii_case(t, 0u64, t.len(), "light") {
+        return ThemeKind.Light
+    }
+    fail BloodshotError.InvalidArg { message: "theme must be 'dark' or 'light'" }
+}
+
+/// Pure zero-alloc sRGB (`0..=255`) -> linear sRGB (`color.Rgb.from_srgb_u8`) -> Ottosson 2021 Oklab.
+pub fn srgb_to_oklab(r: u8, g: u8, b: u8) -> Oklab {
+    oklab_from_linear(linear_from_u8(r, g, b))
+}
+
+/// Pure zero-alloc straight RGBA8 -> Oklab, compositing translucent pixels (`a < 255`) over opaque white
+/// in linear light before converting to Oklab.
+pub fn rgba_to_oklab(r: u8, g: u8, b: u8, a: u8) -> Oklab {
+    oklab_from_linear(linear_over_white(r, g, b, a))
+}
+
+/// Euclidean distance in Oklab space: `sqrt(dl^2 + da^2 + db^2)`.
+pub fn oklab_delta_e(c1: Oklab, c2: Oklab) -> f64 {
+    let dl = c1.l - c2.l
+    let da = c1.a - c2.a
+    let db = c1.b - c2.b
+    std.f64.sqrt(dl * dl + da * da + db * db)
+}
+
+/// WCAG 2.x relative luminance (`0.2126 * R_lin + 0.7152 * G_lin + 0.0722 * B_lin`) in `0.0..=1.0`.
+pub fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    luminance_from_linear(linear_from_u8(r, g, b))
+}
+
+/// Straight RGBA8 relative luminance after compositing translucent pixels (`a < 255`) over opaque white.
+pub fn rgba_relative_luminance(r: u8, g: u8, b: u8, a: u8) -> f64 {
+    luminance_from_linear(linear_over_white(r, g, b, a))
+}
+
+/// WCAG 2.x contrast ratio `(max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)` in `1.0..=21.0`.
+pub fn wcag_contrast_ratio(lum1: f64, lum2: f64) -> f64 {
+    let hi = std.f64.max(lum1, lum2)
+    let lo = std.f64.min(lum1, lum2)
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Convenience WCAG contrast ratio between two `Rgb8` colors.
+pub fn contrast_ratio_rgb(c1: Rgb8, c2: Rgb8) -> f64 {
+    wcag_contrast_ratio(
+        relative_luminance(c1.r, c1.g, c1.b),
+        relative_luminance(c2.r, c2.g, c2.b),
+    )
+}
+
+@derive(Copy)
+priv struct GifHeader {
+    w: u32,
+    h: u32,
+    packed: u8,
+    bg_idx: u8,
+    aspect: u8,
+    gct_len: u64,
+}
+
+@derive(Copy)
+priv struct GifBlock {
+    left: u32,
+    top: u32,
+    w: u32,
+    h: u32,
+    ipacked: u8,
+    lct_start: u64,
+    lct_len: u64,
+    min_code_size: u8,
+    sub_start: u64,
+    sub_end: u64,
+}
+
+@derive(Copy)
+priv struct GifControl {
+    flags: u8,
+    transparent: i32,
+}
+
+priv enum GifPending {
+    Keep,
+    Clear { rect: Rect },
+    Restore { rect: Rect, pixels: Vec<u8> },
+}
+
+@derive(Copy)
+priv struct LinearRgb {
+    r: f64,
+    g: f64,
+    b: f64,
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { BloodshotError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BloodshotError.Io { path: path.clone(), message: std.sys.IoKind.message(kind) }
+    }
+}
+
+priv fn decode_error(label: str, err: image.Error) -> BloodshotError {
+    BloodshotError.Decode { path: label.clone(), message: image_error_message(err) }
+}
+
+priv fn image_error_message(err: image.Error) -> str {
+    match err {
+        .Malformed => "malformed image data",
+        .Unsupported => "unsupported image format",
+        .PixelLimit { w, h } => "image is too large ($w x $h pixels)",
+    }
+}
+
+priv fn gif_malformed(label: str) -> BloodshotError {
+    BloodshotError.Decode { path: label.clone(), message: "malformed GIF data" }
+}
+
+priv fn is_gif_bytes(bytes: [u8]) -> bool {
+    let header: Option<image.Header> = try { .Some(image.inspect(bytes, image.Caps.default())?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+    if header is .Some(h) {
+        return h.format is .Gif
+    }
+    false
+}
+
+priv fn parse_gif_header(bytes: [u8], label: str) -> GifHeader fails { BloodshotError } {
+    let packed = bytes[10u64]
+    let entries: u32 = if packed & 0x80u8 != 0u8 { 1u32 << ((packed & 7u8) + 1u8) } else { 0u32 }
+    let gct_len = entries.to_u64() * 3u64
+    if 13u64 + gct_len > bytes.len() {
+        fail gif_malformed(label)
+    }
+    GifHeader {
+        w: std.bytes.load_u16_le(bytes, 6u64).to_u32(),
+        h: std.bytes.load_u16_le(bytes, 8u64).to_u32(),
+        packed,
+        bg_idx: bytes[11u64],
+        aspect: bytes[12u64],
+        gct_len,
+    }
+}
+
+priv fn parse_gif_block(bytes: [u8], at: u64, label: str) -> GifBlock fails { BloodshotError } {
+    if at + 9u64 > bytes.len() {
+        fail gif_malformed(label)
+    }
+    let left = std.bytes.load_u16_le(bytes, at).to_u32()
+    let top = std.bytes.load_u16_le(bytes, at + 2u64).to_u32()
+    let w = std.bytes.load_u16_le(bytes, at + 4u64).to_u32()
+    let h = std.bytes.load_u16_le(bytes, at + 6u64).to_u32()
+    let ipacked = bytes[at + 8u64]
+    if w == 0u32 || h == 0u32 {
+        fail gif_malformed(label)
+    }
+    let pos = at + 9u64
+    let lct_entries: u32 = if ipacked & 0x80u8 != 0u8 { 1u32 << ((ipacked & 7u8) + 1u8) } else { 0u32 }
+    let lct_len = lct_entries.to_u64() * 3u64
+    let lct_start = pos
+    if pos + lct_len >= bytes.len() {
+        fail gif_malformed(label)
+    }
+    let min_code_size = bytes[pos + lct_len]
+    let sub_start = pos + lct_len + 1u64
+    let sub_end = skip_gif_subblocks(bytes, sub_start, label)?
+    GifBlock { left, top, w, h, ipacked, lct_start, lct_len, min_code_size, sub_start, sub_end }
+}
+
+priv fn skip_gif_subblocks(bytes: [u8], at: u64, label: str) -> u64 fails { BloodshotError } {
+    loop (pos: u64 = at) {
+        if pos >= bytes.len() {
+            fail gif_malformed(label)
+        }
+        let len = bytes[pos].to_u64()
+        if len == 0u64 { break pos + 1u64 }
+        if pos + 1u64 + len > bytes.len() {
+            fail gif_malformed(label)
+        }
+        continue(pos + 1u64 + len)
+    }
+}
+
+priv fn gif_disposal_from_flags(flags: u8) -> image.GifDisposal {
+    match (flags >> 2u8) & 7u8 {
+        1u8 => image.GifDisposal.Keep,
+        2u8 => image.GifDisposal.Background,
+        3u8 => image.GifDisposal.Previous,
+        _ => image.GifDisposal.Unspecified,
+    }
+}
+
+priv fn build_single_gif_bytes(bytes: [u8], header: GifHeader, block: GifBlock, control: GifControl) -> Vec<u8> {
+    let capacity = block.sub_end - block.sub_start + block.lct_len + header.gct_len + 64u64
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    out.push_bytes(b"GIF89a")
+    out.push_u16_le(block.w.to_u16())
+    out.push_u16_le(block.h.to_u16())
+    if block.ipacked & 0x80u8 != 0u8 {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+    } else {
+        out.push_byte(header.packed)
+        out.push_byte(header.bg_idx)
+        out.push_byte(header.aspect)
+        out.push_bytes(bytes[13u64..13u64 + header.gct_len])
+    }
+    if control.transparent >= 0i32 {
+        out.push_byte(0x21u8)
+        out.push_byte(0xf9u8)
+        out.push_byte(4u8)
+        out.push_byte(control.flags & 1u8)
+        out.push_u16_le(0u16)
+        out.push_byte(control.transparent.to_u8())
+        out.push_byte(0u8)
+    }
+    out.push_byte(0x2cu8)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(block.w.to_u16())
+    out.push_u16_le(block.h.to_u16())
+    out.push_byte(block.ipacked)
+    if block.lct_len > 0u64 {
+        out.push_bytes(bytes[block.lct_start..block.lct_start + block.lct_len])
+    }
+    out.push_byte(block.min_code_size)
+    out.push_bytes(bytes[block.sub_start..block.sub_end])
+    out.push_byte(0x3bu8)
+    out.into_vec()
+}
+
+priv fn clear_canvas_rect(mut canvas: Vec<u8>, w: u32, rect: Rect) {
+    let dst = canvas.view_of_mut()
+    let stride = w.to_u64() * 4u64
+    let row_bytes = rect.w.to_u64() * 4u64
+    for y in rect.y.to_u64()..rect.y.to_u64() + rect.h.to_u64() {
+        let row_at = y * stride + rect.x.to_u64() * 4u64
+        let x: u64 = 0u64
+        while x < row_bytes {
+            dst[row_at + x] = 0u8
+            x += 1u64
+        }
+    }
+}
+
+priv fn copy_canvas_rect(canvas: Vec<u8>, w: u32, rect: Rect) -> Vec<u8> {
+    let row_bytes = rect.w.to_u64() * 4u64
+    let out = Vec.with_capacity_u8(row_bytes * rect.h.to_u64())
+    let src = canvas.view_of()
+    let stride = w.to_u64() * 4u64
+    for y in rect.y.to_u64()..rect.y.to_u64() + rect.h.to_u64() {
+        let at = y * stride + rect.x.to_u64() * 4u64
+        out.push_bytes(src[at..at + row_bytes])
+    }
+    out
+}
+
+priv fn restore_canvas_rect(mut canvas: Vec<u8>, w: u32, rect: Rect, pixels: Vec<u8>) {
+    let row_bytes = rect.w.to_u64() * 4u64
+    let stride = w.to_u64() * 4u64
+    for y in 0u64..rect.h.to_u64() {
+        let at = (rect.y.to_u64() + y) * stride + rect.x.to_u64() * 4u64
+        std.Vec.copy_from_slice(mut canvas, at, pixels, row_bytes * y, row_bytes)
+    }
+}
+
+priv fn composite_gif_patch(
+    mut canvas: Vec<u8>,
+    cw: u32,
+    ch: u32,
+    patch: image.Image,
+    left: u32,
+    top: u32,
+    first: bool,
+    transparent: i32,
+) {
+    let pw = patch.w.to_u64()
+    let ph = patch.h.to_u64()
+    let src = patch.pixels.view_of()
+    let dst = canvas.view_of_mut()
+    let cw64 = cw.to_u64()
+    let ch64 = ch.to_u64()
+    let left64 = left.to_u64()
+    let top64 = top.to_u64()
+    let sy: u64 = 0u64
+    while sy < ph {
+        let dy = top64 + sy
+        if dy < ch64 {
+            let sx: u64 = 0u64
+            while sx < pw {
+                let dx = left64 + sx
+                if dx < cw64 {
+                    let src_at = (sy * pw + sx) * 4u64
+                    let alpha = src[src_at + 3u64]
+                    if first || transparent < 0i32 || alpha != 0u8 {
+                        let dst_at = (dy * cw64 + dx) * 4u64
+                        let px = std.bytes.load_u32_le(src, src_at)
+                        std.bytes.store_u32_le_slice(mut dst, dst_at, px)
+                    }
+                }
+                sx += 1u64
+            }
+        }
+        sy += 1u64
+    }
+}
+
+priv fn parse_rect_component(text: str, name: str) -> u32 fails { BloodshotError } {
+    let value = parse_ascii_u32(text.trim())
+    if value is .Some(v) {
+        return v
+    }
+    fail BloodshotError.InvalidArg { message: "rect $name must be a non-negative 32-bit integer" }
+}
+
+priv fn parse_ascii_u32(text: str) -> Option<u32> {
+    let n = text.len()
+    if n == 0u64 || n > 10u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    if acc > 0xffff_ffffu64 { return .None }
+    .Some(acc.to_u32())
+}
+
+priv fn linear_from_u8(r: u8, g: u8, b: u8) -> LinearRgb {
+    let lin = color.Rgb.from_srgb_u8(r, g, b)
+    LinearRgb { r: lin.r.to_f64(), g: lin.g.to_f64(), b: lin.b.to_f64() }
+}
+
+priv fn linear_over_white(r: u8, g: u8, b: u8, a: u8) -> LinearRgb {
+    let lin = linear_from_u8(r, g, b)
+    if a == 255u8 { return lin }
+    let af = a.to_f64() / 255.0
+    let keep = 1.0 - af
+    LinearRgb { r: lin.r * af + keep, g: lin.g * af + keep, b: lin.b * af + keep }
+}
+
+priv fn luminance_from_linear(c: LinearRgb) -> f64 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn oklab_from_linear(c: LinearRgb) -> Oklab {
+    let l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b
+    let m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b
+    let s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b
+    let l_ = std.f64.cbrt(l)
+    let m_ = std.f64.cbrt(m)
+    let s_ = std.f64.cbrt(s)
+    Oklab {
+        l: 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        a: 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        b: 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    }
+}

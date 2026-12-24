@@ -1,0 +1,230 @@
+namespace bloodshot
+
+pub const VERSION: str = "0.1.0"
+
+/// Half-open pixel bounding box `[x, x + w) x [y, y + h)`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub fn Rect.area(r: Rect) -> u64 {
+    r.w.to_u64() * r.h.to_u64()
+}
+
+pub fn Rect.contains(r: Rect, px: u32, py: u32) -> bool {
+    let x = px.to_u64()
+    let y = py.to_u64()
+    let x0 = r.x.to_u64()
+    let y0 = r.y.to_u64()
+    x >= x0 && x < x0 + r.w.to_u64() && y >= y0 && y < y0 + r.h.to_u64()
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let x0 = std.num.min<u32>(a.x, b.x)
+    let y0 = std.num.min<u32>(a.y, b.y)
+    let x1 = std.num.max<u64>(a.x.to_u64() + a.w.to_u64(), b.x.to_u64() + b.w.to_u64())
+    let y1 = std.num.max<u64>(a.y.to_u64() + a.h.to_u64(), b.y.to_u64() + b.h.to_u64())
+    Rect { x: x0, y: y0, w: (x1 - x0.to_u64()).to_u32(), h: (y1 - y0.to_u64()).to_u32() }
+}
+
+pub fn Rect.intersects_or_touches(a: Rect, b: Rect, gap: u32) -> bool {
+    let g = gap.to_u64()
+    let ax0 = a.x.to_u64()
+    let ay0 = a.y.to_u64()
+    let ax1 = ax0 + a.w.to_u64()
+    let ay1 = ay0 + a.h.to_u64()
+    let bx0 = b.x.to_u64()
+    let by0 = b.y.to_u64()
+    let bx1 = bx0 + b.w.to_u64()
+    let by1 = by0 + b.h.to_u64()
+    ax0 <= bx1 + g && bx0 <= ax1 + g && ay0 <= by1 + g && by0 <= ay1 + g
+}
+
+/// Named or unnamed rectangular ignore mask.
+@derive(Eq, Show, std.Json)
+pub struct Mask {
+    pub rect: Rect,
+    pub label: Option<str> = .None,
+}
+
+pub fn Mask.from_rect(rect: Rect) -> Mask {
+    Mask { rect, label: .None }
+}
+
+/// Gamma-encoded 8-bit sRGB color.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+/// Perceptual Oklab color coordinates (`l` in `0..=1`, `a` and `b` signed opponent axes).
+@derive(Copy, Eq, Show, std.Json)
+pub struct Oklab {
+    pub l: f64,
+    pub a: f64,
+    pub b: f64,
+}
+
+/// Configuration for perceptual image diffing (`compare_images`).
+@derive(Eq, Show, std.Json)
+pub struct DiffConfig {
+    pub max_delta_e: f64 = 0.02,
+    pub max_mismatch_pct: f64 = 0.0,
+    pub ignore_masks: Vec<Rect> = [],
+    pub max_shift: u32 = 16,
+    pub max_dirty_regions: u64 = 16,
+    pub cluster_gap: u32 = 4,
+}
+
+pub fn DiffConfig.default() -> DiffConfig {
+    DiffConfig {}
+}
+
+/// Estimated integer translation `(dx, dy)` where content at `(x, y)` in `expected`
+/// moved to `(x + dx, y + dy)` in `actual`, with `confidence` in `0.0..=1.0`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ShiftEstimate {
+    pub dx: i32,
+    pub dy: i32,
+    pub confidence: f64,
+}
+
+/// Structured result of perceptual image comparison.
+@derive(Eq, Show, std.Json)
+pub struct DiffResult {
+    pub passed: bool,
+    pub dimension_mismatch: bool = false,
+    pub expected_w: u32,
+    pub expected_h: u32,
+    pub actual_w: u32,
+    pub actual_h: u32,
+    pub total_pixels: u64,
+    pub compared_pixels: u64,
+    pub masked_pixels: u64,
+    pub mismatched_pixels: u64,
+    pub mismatch_pct: f64,
+    pub mean_delta_e: f64,
+    pub max_delta_e: f64,
+    pub overall_dirty: Option<Rect> = .None,
+    pub dirty_regions: Vec<Rect> = [],
+    pub shift: Option<ShiftEstimate> = .None,
+    pub summary: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ThemeKind {
+    Dark,
+    Light,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity {
+    Warning,
+    Error,
+}
+
+/// Configuration for reference-free visual linting (`lint_image`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct LintConfig {
+    pub min_contrast: f64 = 4.5,
+    pub expect_theme: Option<ThemeKind> = .None,
+    pub expect_bg: Option<Rgb8> = .None,
+    pub bg_max_delta_e: f64 = 0.08,
+}
+
+pub fn LintConfig.default() -> LintConfig {
+    LintConfig {}
+}
+
+/// One reference-free visual lint issue.
+/// `rule` is one of: `"blank-screen"`, `"low-contrast"`, `"edge-clipping"`, `"alignment"`, `"theme-palette"`.
+@derive(Eq, Show, std.Json)
+pub struct LintFinding {
+    pub rule: str,
+    pub severity: Severity,
+    pub message: str,
+    pub rect: Option<Rect> = .None,
+    pub measured: Option<f64> = .None,
+    pub threshold: Option<f64> = .None,
+}
+
+/// Result of reference-free visual linting. `passed` is `findings.is_empty()`.
+@derive(Eq, Show, std.Json)
+pub struct LintResult {
+    pub passed: bool,
+    pub width: u32,
+    pub height: u32,
+    pub findings: Vec<LintFinding> = [],
+}
+
+/// Configuration for multi-frame interaction sequence verification (`analyze_sequence`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SequenceConfig {
+    pub expect_change: bool = false,
+    pub flash_threshold: f64 = 0.35,
+    pub stutter_frames: u32 = 3,
+    pub pixel_delta_e_threshold: f64 = 0.02,
+    pub jump_area_pct_threshold: f64 = 45.0,
+}
+
+pub fn SequenceConfig.default() -> SequenceConfig {
+    SequenceConfig {}
+}
+
+/// Metrics between consecutive frames `from_frame` and `to_frame`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FrameDelta {
+    pub from_frame: u32,
+    pub to_frame: u32,
+    pub changed_pct: f64,
+    pub mean_delta_e: f64,
+    pub max_delta_e: f64,
+    pub mean_luminance: f64,
+    pub dirty_rect: Option<Rect> = .None,
+}
+
+/// One detected sequence anomaly.
+/// `rule` is one of: `"no-op"`, `"flicker"`, `"layout-jump"`, `"stutter"`.
+@derive(Eq, Show, std.Json)
+pub struct SequenceFinding {
+    pub rule: str,
+    pub message: str,
+    pub frame_start: u32,
+    pub frame_end: u32,
+    pub measured: Option<f64> = .None,
+}
+
+/// Result of frame sequence analysis. `passed` is `findings.is_empty()`.
+@derive(Eq, Show, std.Json)
+pub struct SequenceResult {
+    pub passed: bool,
+    pub frame_count: u32,
+    pub width: u32,
+    pub height: u32,
+    pub deltas: Vec<FrameDelta> = [],
+    pub findings: Vec<SequenceFinding> = [],
+}
+
+/// Domain error type for I/O, image decoding/encoding, and invalid CLI/MCP arguments.
+@derive(Eq, Show, std.Json)
+pub enum BloodshotError {
+    Io { path: str, message: str },
+    Decode { path: str, message: str },
+    Encode { message: str },
+    InvalidArg { message: str },
+}
+
+pub fn BloodshotError.message(err: view BloodshotError) -> str {
+    match err {
+        .Io { path, message } => "cannot access '$path': $message",
+        .Decode { path, message } => "cannot decode '$path': $message",
+        .Encode { message } => "cannot encode image: $message",
+        .InvalidArg { message } => "invalid argument: $message",
+    }
+}
