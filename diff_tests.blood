@@ -107,6 +107,7 @@ test "ignore_masks exclude dynamic regions and still catch changes outside them"
     assert changed.overall_dirty == .Some(Rect { x: 3u32, y: 5u32, w: 1u32, h: 1u32 })
     assert changed.dirty_regions.len() == 1u64
     assert changed.dirty_regions[0] == Rect { x: 3u32, y: 5u32, w: 1u32, h: 1u32 }
+    assert changed.shift is .None
 }
 
 test "max_mismatch_pct allows small mismatch rates and rejects rates above the limit" {
@@ -175,11 +176,11 @@ test "dirty regions are tight, ordered by area, and merge within cluster_gap" {
 
 test "shift detection recovers block translation and stays silent on in-place color changes" {
     let expected = diff_solid_image(64u32, 64u32, 30u8, 40u8, 50u8, 255u8)
-    let block = Rect { x: 20u32, y: 20u32, w: 12u32, h: 12u32 }
+    let block = Rect { x: 26u32, y: 26u32, w: 12u32, h: 12u32 }
     diff_fill_rect(mut expected, block, 220u8, 200u8, 80u8, 255u8)
     let moved = diff_clone_image(expected)
     diff_fill_rect(mut moved, block, 30u8, 40u8, 50u8, 255u8)
-    diff_fill_rect(mut moved, Rect { x: 25u32, y: 17u32, w: 12u32, h: 12u32 }, 220u8, 200u8, 80u8, 255u8)
+    diff_fill_rect(mut moved, Rect { x: 31u32, y: 23u32, w: 12u32, h: 12u32 }, 220u8, 200u8, 80u8, 255u8)
     let cfg = DiffConfig.default()
     let res = compare_images(expected, moved, cfg)
     assert !res.passed
@@ -196,6 +197,31 @@ test "shift detection recovers block translation and stays silent on in-place co
     assert !recolored_res.passed
     assert recolored_res.mismatched_pixels > 0u64
     assert recolored_res.shift is .None
+}
+
+test "near-edge changes never fabricate shifts and extreme max_shift stays bounded" {
+    let expected = diff_solid_image(16u32, 16u32, 40u8, 50u8, 60u8, 255u8)
+    let actual = diff_clone_image(expected)
+    diff_set_pixel(mut actual, 3u32, 5u32, 250u8, 250u8, 250u8, 255u8)
+    let single = compare_images(expected, actual, DiffConfig.default())
+    assert !single.passed
+    assert single.mismatched_pixels == 1u64
+    assert single.shift is .None
+
+    let edge_actual = diff_clone_image(expected)
+    diff_fill_rect(mut edge_actual, Rect { x: 0u32, y: 0u32, w: 2u32, h: 2u32 }, 250u8, 250u8, 250u8, 255u8)
+    let edge = compare_images(expected, edge_actual, DiffConfig.default())
+    assert !edge.passed
+    assert edge.mismatched_pixels == 4u64
+    assert edge.shift is .None
+
+    let small_actual = diff_clone_image(expected)
+    diff_fill_rect(mut small_actual, Rect { x: 3u32, y: 5u32, w: 2u32, h: 2u32 }, 250u8, 250u8, 250u8, 255u8)
+    let huge_cfg = DiffConfig { max_shift: 1_000_000u32, ..DiffConfig.default() }
+    let huge = compare_images(expected, small_actual, huge_cfg)
+    assert !huge.passed
+    assert huge.mismatched_pixels == 4u64
+    assert huge.shift is .None
 }
 
 priv fn diff_solid_image(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
